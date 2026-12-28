@@ -12,8 +12,8 @@ use crate::{
     caps::{require_fs_read, require_fs_write, require_non_empty_grants},
     compress::{
         cas::{
-            BrokeredCasWritePort, BrokeredCasWriteRequest, ContentCasPrecondition,
-            DestinationCasPrecondition, SourceCasPrecondition,
+            BrokeredCasWritePort, BrokeredCasWriteRequest, CasPublicationCapability,
+            ContentCasPrecondition, DestinationCasPrecondition, SourceCasPrecondition,
         },
         model::{CompressProtocolLedger, CompressRound, CompressStatus, LossManifest},
     },
@@ -249,8 +249,8 @@ impl CompressWorkflow {
         let initial_source_raw_digest = loaded.raw_digest.clone();
         let initial_source_bytes = loaded.byte_size;
 
-        // Capture the expected destination precondition prior to review so concurrent destination
-        // creation or modification is also detected atomically at commit time.
+        // Capture the expected destination precondition prior to review. The configured CAS
+        // broker must atomically bind it together with the source content version at publication.
         let destination_precondition = match &request.output_path {
             None => None,
             Some(dest_path) if dest_path == &request.source_path => {
@@ -274,16 +274,19 @@ impl CompressWorkflow {
         if let (Some(cas_writer), Some(precondition)) =
             (self.cas_writer.as_ref(), destination_precondition.as_ref())
         {
-            let requires_atomic_replace = matches!(
-                precondition,
+            let required = match precondition {
+                DestinationCasPrecondition::MustNotExist => {
+                    CasPublicationCapability::SourceConditionedCreate
+                }
                 DestinationCasPrecondition::SameAsSource
-                    | DestinationCasPrecondition::MustMatchDigest { .. }
-            );
-            if requires_atomic_replace && !cas_writer.supports_atomic_replace() {
-                return Err(InsightError::Sdk(SdkError::CapabilityDenied(
-                    "configured BrokeredCasWritePort cannot atomically enforce content-version preconditions for replacing an existing file; publish to a new path or use an atomic content-versioned broker"
-                        .to_owned(),
-                )));
+                | DestinationCasPrecondition::MustMatchDigest { .. } => {
+                    CasPublicationCapability::ContentConditionedReplace
+                }
+            };
+            if !cas_writer.supports_cas_capability(required) {
+                return Err(InsightError::Sdk(SdkError::CapabilityDenied(format!(
+                    "configured BrokeredCasWritePort cannot provide required atomic CAS capability {required:?}"
+                ))));
             }
         }
         let mut ledger = CompressProtocolLedger::new(&loaded.text)?;

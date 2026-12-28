@@ -50,10 +50,11 @@ use oms_tool_insight::{
         RepairWorkerOutcome, RepairWorkerPort, SkippedCheck,
     },
     compress::{
-        BrokeredCasWritePort, BrokeredCasWriteRequest, CompressConfig, CompressRequest,
-        CompressStatus, CompressWorkflow, ConfinedCasRootConfig, ConfinedRootCasWriter,
-        ContentCasPrecondition, DestinationCasPrecondition, DraftReviewerPort, LossManifest,
-        ReviewPromptContext, ReviewerAction, SourceCasPrecondition,
+        BrokeredCasWritePort, BrokeredCasWriteRequest, CasPublicationCapability, CompressConfig,
+        CompressRequest, CompressStatus, CompressWorkflow, ConfinedCasRootConfig,
+        ConfinedRootCasWriter, ContentCasPrecondition, DestinationCasPrecondition,
+        DraftReviewerPort, LossManifest, ReviewPromptContext, ReviewerAction,
+        SourceCasPrecondition,
     },
     confined_resource_limits,
     insight::TrackedChangeRecord,
@@ -236,6 +237,10 @@ impl HostCapProxy for AdversarialHostFs {
 
 #[async_trait]
 impl BrokeredCasWritePort for AdversarialHostFs {
+    fn supports_cas_capability(&self, _capability: CasPublicationCapability) -> bool {
+        true
+    }
+
     async fn fs_write_cas(
         &self,
         req: BrokeredCasWriteRequest,
@@ -2097,8 +2102,8 @@ struct GapMutatingCasWrapper {
 
 #[async_trait]
 impl BrokeredCasWritePort for GapMutatingCasWrapper {
-    fn supports_atomic_replace(&self) -> bool {
-        self.inner.supports_atomic_replace()
+    fn supports_cas_capability(&self, capability: CasPublicationCapability) -> bool {
+        self.inner.supports_cas_capability(capability)
     }
 
     async fn fs_write_cas(
@@ -2170,10 +2175,9 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
     assert_eq!(dry_run.bytes_written, 0);
     assert_eq!(mem_fs.write_count(), 0);
 
-    // 2. Real handle-confined ConfinedRootCasWriter fails closed on existing-file replacement
-    //    (`SameAsSource` / `MustMatchDigest`) because raw local filesystems lack a kernel-atomic
-    //    content-version precondition against external editors/processes, while enforcing
-    //    kernel-atomic create-new (`MustNotExist`) with cross-instance serialization.
+    // 2. Raw local filesystems cannot atomically bind an externally mutable source version to
+    //    either destination creation or replacement, so ConfinedRootCasWriter advertises neither
+    //    typed capability and every publication path fails closed.
     let workspace = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(workspace.path().join("docs")).unwrap();
     let initial_source = "Original specification text with redundant phrasing.";
@@ -2193,9 +2197,15 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
         .unwrap()
         .with_expected_epochs(epochs),
     );
-    assert!(!confined_broker.supports_atomic_replace());
+    assert!(
+        !confined_broker.supports_cas_capability(CasPublicationCapability::SourceConditionedCreate)
+    );
+    assert!(
+        !confined_broker
+            .supports_cas_capability(CasPublicationCapability::ContentConditionedReplace)
+    );
 
-    // 2a. In-place `SameAsSource` fails closed via CompressWorkflow without touching disk.
+    // 2a. In-place replacement fails during typed capability preflight without touching disk.
     let inplace_wf = CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove))
         .with_cas_writer(Arc::clone(&confined_broker) as Arc<dyn BrokeredCasWritePort>);
     let inplace_err = inplace_wf
@@ -2223,19 +2233,18 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
     ));
     assert_eq!(std::fs::read_to_string(&spec_disk).unwrap(), initial_source);
 
-    // 2b. Out-of-place `MustNotExist` detects concurrent source edits before commit and leaves
-    //     both the edited source and the absent destination untouched.
-    let concurrent_disk_edit = "CONCURRENT EDIT WRITTEN BEFORE COMMIT";
+    // 2b. Source-conditioned create also fails during preflight. The wrapper hook would mutate the
+    //     source if fs_write_cas were reached, proving unsupported publication is never attempted.
     let spec_disk_clone = spec_disk.clone();
     let source_race_wrapper = Arc::new(GapMutatingCasWrapper {
         inner: Arc::clone(&confined_broker),
         on_before_commit: Mutex::new(Some(Box::new(move || {
-            std::fs::write(&spec_disk_clone, concurrent_disk_edit).unwrap();
+            std::fs::write(&spec_disk_clone, "SHOULD NOT RUN").unwrap();
         }))),
     });
-    let raced_wf = CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove))
+    let create_wf = CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove))
         .with_cas_writer(source_race_wrapper);
-    let raced_err = raced_wf
+    let create_err = create_wf
         .run(
             &CompressRequest {
                 root_handle: root_handle.clone(),
@@ -2255,30 +2264,25 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
         )
         .await;
     assert!(matches!(
-        raced_err,
-        Err(InsightError::Sdk(SdkError::FenceConflict(_)))
+        create_err,
+        Err(InsightError::Sdk(SdkError::CapabilityDenied(_)))
     ));
-    assert_eq!(
-        std::fs::read_to_string(&spec_disk).unwrap(),
-        concurrent_disk_edit
-    );
+    assert_eq!(std::fs::read_to_string(&spec_disk).unwrap(), initial_source);
     assert!(!workspace.path().join("docs/out.md").exists());
 
-    // 3. Out-of-place `overwrite: true` against a previously absent destination (`MustNotExist`)
-    //    rejects concurrent destination creation with FenceConflict, and once the destination
-    //    exists (`MustMatchDigest`), ConfinedRootCasWriter refuses existing-file overwrite
-    //    fail-closed with CapabilityDenied without clobbering it.
+    // 3. `overwrite: true` does not weaken an initially absent destination into local create.
     let out_disk = workspace.path().join("docs/out.md");
     let out_disk_create = out_disk.clone();
     let create_race_wrapper = Arc::new(GapMutatingCasWrapper {
         inner: Arc::clone(&confined_broker),
         on_before_commit: Mutex::new(Some(Box::new(move || {
-            std::fs::write(&out_disk_create, "CONCURRENTLY CREATED DESTINATION").unwrap();
+            std::fs::write(&out_disk_create, "SHOULD NOT RUN").unwrap();
         }))),
     });
-    let create_race_wf = CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove))
-        .with_cas_writer(create_race_wrapper);
-    let create_race_err = create_race_wf
+    let overwrite_create_wf =
+        CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove))
+            .with_cas_writer(create_race_wrapper);
+    let overwrite_create_err = overwrite_create_wf
         .run(
             &CompressRequest {
                 root_handle: root_handle.clone(),
@@ -2298,16 +2302,13 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
         )
         .await;
     assert!(matches!(
-        create_race_err,
-        Err(InsightError::Sdk(SdkError::FenceConflict(_)))
+        overwrite_create_err,
+        Err(InsightError::Sdk(SdkError::CapabilityDenied(_)))
     ));
-    assert_eq!(
-        std::fs::read_to_string(&out_disk).unwrap(),
-        "CONCURRENTLY CREATED DESTINATION"
-    );
+    assert!(!out_disk.exists());
 
-    // Now `docs/out.md` exists (`MustMatchDigest`); ConfinedRootCasWriter fails closed instead
-    // of performing a non-atomic check-then-replace overwrite.
+    // An externally created destination remains untouched when replacement is requested.
+    std::fs::write(&out_disk, "EXTERNAL DESTINATION").unwrap();
     let existing_dest_wf =
         CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove))
             .with_cas_writer(Arc::clone(&confined_broker) as Arc<dyn BrokeredCasWritePort>);
@@ -2336,15 +2337,15 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
     ));
     assert_eq!(
         std::fs::read_to_string(&out_disk).unwrap(),
-        "CONCURRENTLY CREATED DESTINATION"
+        "EXTERNAL DESTINATION"
     );
 
-    // 4. Clean uncontested atomic create-new (`MustNotExist`) succeeds verbatim via
-    //    ConfinedRootCasWriter.
+    // 4. Even uncontested local create-new fails closed; absence of observed contention is not an
+    //    atomic source-version precondition.
     let fresh_disk = workspace.path().join("docs/fresh.md");
     let clean_wf = CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove))
         .with_cas_writer(Arc::clone(&confined_broker) as Arc<dyn BrokeredCasWritePort>);
-    let clean_out = clean_wf
+    let clean_err = clean_wf
         .run(
             &CompressRequest {
                 root_handle: root_handle.clone(),
@@ -2362,14 +2363,14 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
                 CancelSignal::never(),
             ),
         )
-        .await
-        .unwrap();
-    assert_eq!(clean_out.status, CompressStatus::Approved);
-    assert_eq!(std::fs::read_to_string(&fresh_disk).unwrap(), "short");
+        .await;
+    assert!(matches!(
+        clean_err,
+        Err(InsightError::Sdk(SdkError::CapabilityDenied(_)))
+    ));
+    assert!(!fresh_disk.exists());
 
-    // 5. Two INDEPENDENT ConfinedRootCasWriter instances racing concurrently on the same new
-    //    destination serialize cleanly: EXACTLY ONE wins and the loser fails with FenceConflict
-    //    without clobbering the winner.
+    // 5. Independent local writers both fail closed rather than racing to report CAS success.
     let second_confined_broker = Arc::new(
         ConfinedRootCasWriter::open_single(
             root_handle.clone(),
@@ -2388,8 +2389,8 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
         precondition: ContentCasPrecondition {
             source: SourceCasPrecondition {
                 source_path: source_path.clone(),
-                expected_sha256: sha256_hex(concurrent_disk_edit.as_bytes()),
-                expected_bytes: u64::try_from(concurrent_disk_edit.len()).unwrap(),
+                expected_sha256: sha256_hex(initial_source.as_bytes()),
+                expected_bytes: u64::try_from(initial_source.len()).unwrap(),
             },
             destination: DestinationCasPrecondition::MustNotExist,
         },
@@ -2405,17 +2406,11 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
         confined_broker.fs_write_cas(cas_req_a),
         second_confined_broker.fs_write_cas(cas_req_b),
     );
-    let (winner_content, loser_err) = match (res_a, res_b) {
-        (Ok(_), Err(err)) => ("winner-alpha", err),
-        (Err(err), Ok(_)) => ("winner-beta", err),
-        (first, second) => panic!(
-            "expected exactly one winner and one FenceConflict loser across two independent writers, got ({first:?}, {second:?})"
-        ),
-    };
-    assert!(matches!(loser_err, SdkError::FenceConflict(_)));
-    assert_eq!(std::fs::read_to_string(&race_disk).unwrap(), winner_content);
+    assert!(matches!(res_a, Err(SdkError::CapabilityDenied(_))));
+    assert!(matches!(res_b, Err(SdkError::CapabilityDenied(_))));
+    assert!(!race_disk.exists());
 
-    // 6. Advancing fencing epochs invalidates stale CAS writes atomically inside the broker.
+    // 6. Advancing fencing epochs still takes precedence over unsupported publication.
     confined_broker.update_expected_epochs(EpochSnapshot {
         lease_epoch: LeaseEpoch::new(9),
         policy_epoch: PolicyEpoch::initial(),
@@ -2432,8 +2427,8 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
             precondition: ContentCasPrecondition {
                 source: SourceCasPrecondition {
                     source_path: source_path.clone(),
-                    expected_sha256: sha256_hex(concurrent_disk_edit.as_bytes()),
-                    expected_bytes: u64::try_from(concurrent_disk_edit.len()).unwrap(),
+                    expected_sha256: sha256_hex(initial_source.as_bytes()),
+                    expected_bytes: u64::try_from(initial_source.len()).unwrap(),
                 },
                 destination: DestinationCasPrecondition::MustNotExist,
             },
@@ -2445,7 +2440,7 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
     assert!(matches!(stale_err, Err(SdkError::StaleEpoch(_))));
     assert!(!workspace.path().join("docs/stale.md").exists());
 
-    // 7. ConfinedRootCasWriter refuses symlinks at destination fail-closed without following them.
+    // 7. Unsupported CAS never follows or overwrites a destination symlink.
     #[cfg(unix)]
     {
         confined_broker.update_expected_epochs(epochs);
@@ -2466,8 +2461,8 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
                 precondition: ContentCasPrecondition {
                     source: SourceCasPrecondition {
                         source_path: source_path.clone(),
-                        expected_sha256: sha256_hex(concurrent_disk_edit.as_bytes()),
-                        expected_bytes: u64::try_from(concurrent_disk_edit.len()).unwrap(),
+                        expected_sha256: sha256_hex(initial_source.as_bytes()),
+                        expected_bytes: u64::try_from(initial_source.len()).unwrap(),
                     },
                     destination: DestinationCasPrecondition::MustNotExist,
                 },

@@ -7,8 +7,9 @@ mod model;
 mod workflow;
 
 pub use cas::{
-    BrokeredCasWritePort, BrokeredCasWriteRequest, ConfinedCasRootConfig, ConfinedRootCasWriter,
-    ContentCasPrecondition, DestinationCasPrecondition, SourceCasPrecondition,
+    BrokeredCasWritePort, BrokeredCasWriteRequest, CasPublicationCapability, ConfinedCasRootConfig,
+    ConfinedRootCasWriter, ContentCasPrecondition, DestinationCasPrecondition,
+    SourceCasPrecondition,
 };
 pub use model::{
     CompressMetrics, CompressProtocolLedger, CompressRound, CompressStatus, LossEntry, LossManifest,

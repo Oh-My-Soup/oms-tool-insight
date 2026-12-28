@@ -205,6 +205,38 @@ impl CrossInstanceRootLock {
             })
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn try_lock(&self) -> Result<Option<RootMutationGuard<'_>>, SdkError> {
+        let process_guard = match self.process_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                return Err(SdkError::Internal(
+                    "confined root mutation lock was poisoned".to_owned(),
+                ));
+            }
+        };
+        #[cfg(unix)]
+        {
+            match self.os_lock_file.try_lock() {
+                Ok(()) => Ok(Some(RootMutationGuard {
+                    os_lock_file: &self.os_lock_file,
+                    _process_guard: process_guard,
+                })),
+                Err(fs::TryLockError::WouldBlock) => Ok(None),
+                Err(fs::TryLockError::Error(err)) => Err(SdkError::Internal(format!(
+                    "failed to try exclusive OS lock on confined root: {err}"
+                ))),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Some(RootMutationGuard {
+                _process_guard: process_guard,
+            }))
+        }
+    }
 }
 
 #[cfg(any(

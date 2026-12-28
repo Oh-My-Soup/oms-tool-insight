@@ -1,22 +1,14 @@
 //! Atomic content compare-and-swap (CAS) brokered write port and handle-confined
 //! [`oms_platform_fs_safe::ConfinedRoot`] implementation for `compress`.
 //!
-//! Enforces atomic publication preconditions rather than check-then-unconditional-replace:
-//! - [`BrokeredCasWritePort`] requires implementations to enforce [`ContentCasPrecondition`]
-//!   atomically at publication time or fail closed with [`SdkError::CapabilityDenied`].
-//! - [`ConfinedRootCasWriter`] serializes mutations across all instances targeting the same
-//!   canonical root (process-wide canonical-root lock plus OS-level `flock` on the confined root
-//!   directory handle on Unix), enforces kernel-atomic create-new publication
-//!   (`RENAME_NOREPLACE` / `RENAME_EXCL` / non-replacing Windows rename) for
-//!   [`DestinationCasPrecondition::MustNotExist`], and **fails closed** with
-//!   [`SdkError::CapabilityDenied`] for [`DestinationCasPrecondition::SameAsSource`] and
-//!   [`DestinationCasPrecondition::MustMatchDigest`] because raw local filesystems provide no
-//!   atomic conditional-replace primitive against external editors or concurrent processes.
+//! [`BrokeredCasWritePort`] declares which cross-file atomic publication capabilities its storage
+//! actually provides. [`ConfinedRootCasWriter`] keeps its broader cross-instance mutation lock,
+//! but advertises no CAS publication capability: raw local filesystems cannot atomically bind an
+//! exact source content version to either destination creation or replacement against arbitrary
+//! external writers. It therefore fails closed for every [`ContentCasPrecondition`].
 
 mod root_lock;
 
-#[cfg(test)]
-use std::sync::Mutex;
 use std::{
     collections::BTreeMap,
     io::{Read as _, Seek as _, SeekFrom},
@@ -40,7 +32,6 @@ use self::root_lock::{CrossInstanceRootLock, open_confined_root_with_lock};
 use crate::{
     error::InsightError,
     limits::{MAX_COMPRESS_DOCUMENT_BYTES, MAX_LIST_ENTRIES_PER_DIR},
-    workspace_fs::sha256_hex,
 };
 
 /// Expected raw source state verified atomically at publication time.
@@ -81,6 +72,27 @@ pub struct ContentCasPrecondition {
     pub destination: DestinationCasPrecondition,
 }
 
+/// Atomic publication capability required by a [`ContentCasPrecondition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CasPublicationCapability {
+    /// Atomically bind the expected source content version to creation of a still-absent
+    /// destination.
+    SourceConditionedCreate,
+    /// Atomically bind the expected source and destination content versions to replacement.
+    ContentConditionedReplace,
+}
+
+impl DestinationCasPrecondition {
+    const fn required_capability(&self) -> CasPublicationCapability {
+        match self {
+            Self::MustNotExist => CasPublicationCapability::SourceConditionedCreate,
+            Self::SameAsSource | Self::MustMatchDigest { .. } => {
+                CasPublicationCapability::ContentConditionedReplace
+            }
+        }
+    }
+}
+
 /// Atomic compare-and-swap brokered file write request carrying fencing epochs and a
 /// [`ContentCasPrecondition`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,27 +119,17 @@ pub struct BrokeredCasWriteRequest {
 
 /// Host-brokered atomic compare-and-swap file write port for [`super::CompressWorkflow`].
 ///
-/// Implementations MUST validate fencing epochs, enforce `req.precondition` **atomically at
-/// publication time** (with no verify-then-unconditional-replace gap against external editors,
-/// concurrent processes, or independent writer instances), and return [`SdkError::FenceConflict`]
-/// without mutating the destination whenever the precondition no longer holds.
-///
-/// Backends whose underlying storage cannot atomically enforce a content-version precondition when
-/// replacing an existing file ([`DestinationCasPrecondition::SameAsSource`] or
-/// [`DestinationCasPrecondition::MustMatchDigest`]) MUST return `false` from
-/// [`Self::supports_atomic_replace`] and fail closed with [`SdkError::CapabilityDenied`] inside
-/// [`Self::fs_write_cas`].
+/// Implementations MUST validate fencing epochs and enforce the complete `req.precondition`
+/// atomically at publication time, with no source-verification-to-publication gap against external
+/// processes or independent writer instances. If storage cannot provide the required
+/// [`CasPublicationCapability`], the implementation MUST advertise that fact and fail closed with
+/// [`SdkError::CapabilityDenied`] without mutating either path.
 #[async_trait]
 pub trait BrokeredCasWritePort: Send + Sync {
-    /// Whether this broker can atomically enforce content-version preconditions when replacing an
-    /// existing file ([`DestinationCasPrecondition::SameAsSource`] or
-    /// [`DestinationCasPrecondition::MustMatchDigest`]).
+    /// Whether this broker atomically provides `capability` against arbitrary external writers.
     ///
-    /// Raw local filesystem writers that cannot prevent concurrent external writers from being
-    /// overwritten in a verify-to-rename window MUST return `false` and fail closed.
-    fn supports_atomic_replace(&self) -> bool {
-        true
-    }
+    /// Process-local mutexes, advisory locks, and a final re-read do not satisfy this contract.
+    fn supports_cas_capability(&self, capability: CasPublicationCapability) -> bool;
 
     /// Atomically enforce `req.precondition` and persist `req.content` to `req.relative_path`.
     async fn fs_write_cas(
@@ -164,9 +166,6 @@ impl ConfinedCasRootConfig {
     }
 }
 
-#[cfg(test)]
-type BeforePublishHook = Arc<dyn Fn() + Send + Sync>;
-
 struct ConfinedCasRootEntry {
     confined_root: ConfinedRoot,
     writable: bool,
@@ -174,8 +173,6 @@ struct ConfinedCasRootEntry {
     max_write_bytes: usize,
     max_list_entries: usize,
     root_lock: CrossInstanceRootLock,
-    #[cfg(test)]
-    before_publish_hook: Mutex<Option<BeforePublishHook>>,
 }
 
 impl std::fmt::Debug for ConfinedCasRootEntry {
@@ -195,21 +192,11 @@ impl std::fmt::Debug for ConfinedCasRootEntry {
 /// Handle-confined [`BrokeredCasWritePort`] and [`HostCapProxy`] backed by
 /// [`oms_platform_fs_safe::ConfinedRoot`].
 ///
-/// Security invariants:
-/// - Serializes all brokered mutations (`fs_write_cas`, `fs_write`, `fs_remove`, `fs_rename`)
-///   across every [`ConfinedRootCasWriter`] instance targeting the same canonical root via a
-///   process-wide canonical-root lock plus an exclusive OS `flock` on the confined root directory
-///   handle on Unix.
-/// - For [`DestinationCasPrecondition::MustNotExist`], publishes strictly through kernel-atomic
-///   non-replacing rename (`overwrite = false`: `renameat2(RENAME_NOREPLACE)` on Linux,
-///   `renameatx_np(RENAME_EXCL)` on macOS, non-replacing `FileRenameInformationEx` on Windows),
-///   mapping concurrent creation to [`SdkError::FenceConflict`] without overwriting any file.
-/// - For [`DestinationCasPrecondition::SameAsSource`] and
-///   [`DestinationCasPrecondition::MustMatchDigest`], **fails closed** with
-///   [`SdkError::CapabilityDenied`] (`supports_atomic_replace() == false`) because raw local OS
-///   filesystems lack a kernel-atomic conditional-replace primitive that can enforce a
-///   content-version precondition against external editors or concurrent processes. Replacing an
-///   existing file requires an authoritative content-versioned [`BrokeredCasWritePort`] backend.
+/// The cross-instance root lock serializes broker-mediated mutations, including cooperating Unix
+/// processes that take the same advisory `flock`. It does not exclude arbitrary external editors,
+/// so this raw filesystem adapter advertises neither
+/// [`CasPublicationCapability::SourceConditionedCreate`] nor
+/// [`CasPublicationCapability::ContentConditionedReplace`] and fails closed for CAS publication.
 #[derive(Debug, Clone)]
 pub struct ConfinedRootCasWriter {
     roots: BTreeMap<ResourceHandleId, Arc<ConfinedCasRootEntry>>,
@@ -230,8 +217,6 @@ impl ConfinedRootCasWriter {
             max_write_bytes: config.max_write_bytes.max(1),
             max_list_entries: config.max_list_entries.max(1),
             root_lock,
-            #[cfg(test)]
-            before_publish_hook: Mutex::new(None),
         });
         let mut roots = BTreeMap::new();
         roots.insert(root_handle, entry);
@@ -239,21 +224,6 @@ impl ConfinedRootCasWriter {
             roots,
             expected_epochs: None,
         })
-    }
-
-    #[cfg(test)]
-    fn set_before_publish_hook(
-        &self,
-        root_handle: &ResourceHandleId,
-        hook: Option<BeforePublishHook>,
-    ) {
-        if let Some(entry) = self.roots.get(root_handle) {
-            let mut guard = entry
-                .before_publish_hook
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            *guard = hook;
-        }
     }
 
     /// Enforce live fencing epoch checks (`lease_epoch`, `policy_epoch`, `capability_epoch`) on
@@ -312,7 +282,7 @@ impl ConfinedRootCasWriter {
 
 #[async_trait]
 impl BrokeredCasWritePort for ConfinedRootCasWriter {
-    fn supports_atomic_replace(&self) -> bool {
+    fn supports_cas_capability(&self, _capability: CasPublicationCapability) -> bool {
         false
     }
 
@@ -357,10 +327,6 @@ impl BrokeredCasWritePort for ConfinedRootCasWriter {
                 ));
             }
 
-            // Enforce atomic publication preconditions fail-closed. Raw local OS filesystems do
-            // not provide a kernel-atomic conditional-replace syscall for overwriting existing
-            // files against external editors or concurrent processes; only exclusive create-new
-            // publication (`MustNotExist`, `overwrite = false`) is kernel-atomic.
             match &req.precondition.destination {
                 DestinationCasPrecondition::SameAsSource => {
                     if req.relative_path != req.precondition.source.source_path {
@@ -374,10 +340,6 @@ impl BrokeredCasWritePort for ConfinedRootCasWriter {
                             "in-place CAS write requires `overwrite: true`".to_owned(),
                         ));
                     }
-                    return Err(SdkError::CapabilityDenied(
-                        "in-place CAS replacement (`SameAsSource`) is refused by raw local filesystem ConfinedRootCasWriter: local OS rename cannot atomically enforce a content-version precondition against external editors or concurrent processes; publish to a new path (`MustNotExist`) or use a content-versioned atomic BrokeredCasWritePort backend"
-                            .to_owned(),
-                    ));
                 }
                 DestinationCasPrecondition::MustMatchDigest {
                     expected_sha256, ..
@@ -392,10 +354,6 @@ impl BrokeredCasWritePort for ConfinedRootCasWriter {
                             "invalid destination expected_sha256 digest".to_owned(),
                         ));
                     }
-                    return Err(SdkError::CapabilityDenied(
-                        "existing-file CAS replacement (`MustMatchDigest`) is refused by raw local filesystem ConfinedRootCasWriter: local OS rename cannot atomically enforce a content-version precondition against external editors or concurrent processes; publish to a new path (`MustNotExist`) or use a content-versioned atomic BrokeredCasWritePort backend"
-                            .to_owned(),
-                    ));
                 }
                 DestinationCasPrecondition::MustNotExist => {
                     if req.relative_path == req.precondition.source.source_path {
@@ -407,68 +365,10 @@ impl BrokeredCasWritePort for ConfinedRootCasWriter {
                 }
             }
 
-            // Step 1: Verify exact source bytes via handle-confined open + bounded read.
-            verify_confined_file_digest(
-                &entry.confined_root,
-                req.precondition.source.source_path.as_str(),
-                entry.max_read_bytes,
-                &req.precondition.source.expected_sha256,
-                req.precondition.source.expected_bytes,
-                "source",
-            )?;
-
-            // Step 2: Reject symlinks and pre-existing destinations before allocating a temp file.
-            match entry.confined_root.stat_entry(req.relative_path.as_str()) {
-                Err(FsSafeError::NotFound { .. }) => {}
-                Ok(existing) if existing.kind == EntryKind::Symlink => {
-                    return Err(SdkError::CapabilityDenied(format!(
-                        "refused symlink destination `{}`",
-                        req.relative_path.as_str()
-                    )));
-                }
-                Ok(_) => {
-                    return Err(SdkError::FenceConflict(format!(
-                        "destination `{}` already exists (MustNotExist precondition failed)",
-                        req.relative_path.as_str()
-                    )));
-                }
-                Err(err) => return Err(map_fs_safe_error(err)),
-            }
-
-            #[cfg(test)]
-            {
-                let hook = entry
-                    .before_publish_hook
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                if let Some(callback) = hook {
-                    callback();
-                }
-            }
-
-            // Step 3: Publish strictly via kernel-atomic non-replacing rename (`overwrite = false`:
-            // `RENAME_NOREPLACE` on Linux, `RENAME_EXCL` on macOS, non-replacing
-            // `FileRenameInformationEx` on Windows). Any external writer or process creating the
-            // destination even inside the verify->rename gap triggers `AlreadyExists` ->
-            // `FenceConflict` without ever being overwritten.
-            entry
-                .confined_root
-                .write_file_atomic(
-                    req.relative_path.as_str(),
-                    &req.content,
-                    req.create_parents,
-                    false,
-                )
-                .map_err(|err| match err {
-                    FsSafeError::AlreadyExists { path } => SdkError::FenceConflict(format!(
-                        "destination `{path}` was concurrently created before atomic exclusive publication"
-                    )),
-                    other => map_fs_safe_error(other),
-                })?;
-
-            let bytes_written = u64::try_from(req.content.len()).unwrap_or(u64::MAX);
-            Ok(HostFsWriteResponse { bytes_written })
+            let capability = req.precondition.destination.required_capability();
+            Err(SdkError::CapabilityDenied(format!(
+                "ConfinedRootCasWriter cannot provide {capability:?} atomically against arbitrary external writers; use an authoritative content-versioned BrokeredCasWritePort"
+            )))
         })
         .await
         .map_err(|err| SdkError::Internal(format!("CAS write task join failure: {err}")))?
@@ -680,83 +580,6 @@ impl HostCapProxy for ConfinedRootCasWriter {
         .await
         .map_err(|err| SdkError::Internal(format!("fs_rename task join failure: {err}")))?
     }
-}
-
-fn verify_confined_file_digest(
-    root: &ConfinedRoot,
-    rel: &str,
-    max_bytes: usize,
-    expected_sha256: &str,
-    expected_bytes: u64,
-    role: &str,
-) -> Result<(), SdkError> {
-    if !is_sha256_hex(expected_sha256) {
-        return Err(SdkError::InvalidArgument(format!(
-            "invalid {role} expected_sha256 digest"
-        )));
-    }
-    let stat = match root.stat_entry(rel) {
-        Ok(info) => info,
-        Err(FsSafeError::NotFound { .. }) => {
-            return Err(SdkError::FenceConflict(format!(
-                "{role} `{rel}` disappeared prior to atomic CAS commit"
-            )));
-        }
-        Err(err) => return Err(map_fs_safe_error(err)),
-    };
-    if stat.kind == EntryKind::Symlink {
-        return Err(SdkError::CapabilityDenied(format!(
-            "refused symlink {role} `{rel}` during atomic CAS check"
-        )));
-    }
-    if stat.kind != EntryKind::File {
-        return Err(SdkError::FenceConflict(format!(
-            "{role} `{rel}` is no longer a regular file"
-        )));
-    }
-
-    let file = root.open_file_readonly(rel).map_err(|err| match err {
-        FsSafeError::NotFound { .. } => SdkError::FenceConflict(format!(
-            "{role} `{rel}` disappeared prior to atomic CAS commit"
-        )),
-        other => map_fs_safe_error(other),
-    })?;
-    let handle_len = file
-        .metadata()
-        .map_err(|err| SdkError::Internal(format!("stat opened {role} `{rel}` failed: {err}")))?
-        .len();
-    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if handle_len > max_u64 {
-        return Err(SdkError::FenceConflict(format!(
-            "{role} `{rel}` grew beyond maximum readable size ({max_bytes} bytes, observed {handle_len} bytes)"
-        )));
-    }
-    let mut bytes = Vec::new();
-    file.take(max_u64.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|err| SdkError::Internal(format!("read opened {role} `{rel}` failed: {err}")))?;
-    // Release the read handle immediately before atomic rename (required on Windows).
-    let observed_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-    if bytes.len() > max_bytes || observed_len != handle_len {
-        return Err(SdkError::FenceConflict(format!(
-            "{role} `{rel}` changed concurrently during handle-verified CAS read (handle={handle_len}, observed={observed_len})"
-        )));
-    }
-    if stat
-        .size_bytes
-        .is_some_and(|stat_len| stat_len != observed_len)
-    {
-        return Err(SdkError::FenceConflict(format!(
-            "{role} `{rel}` changed size between stat and handle read"
-        )));
-    }
-    let observed_sha256 = sha256_hex(&bytes);
-    if observed_len != expected_bytes || observed_sha256 != expected_sha256 {
-        return Err(SdkError::FenceConflict(format!(
-            "{role} `{rel}` changed concurrently before commit (expected sha256={expected_sha256} len={expected_bytes}, observed sha256={observed_sha256} len={observed_len})"
-        )));
-    }
-    Ok(())
 }
 
 fn is_sha256_hex(raw: &str) -> bool {

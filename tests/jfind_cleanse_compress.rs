@@ -31,9 +31,10 @@ use oms_tool_insight::{
         RepairWorkerOutcome, RepairWorkerPort, StreamDiagnosticParser,
     },
     compress::{
-        BrokeredCasWritePort, BrokeredCasWriteRequest, CompressConfig, CompressProtocolLedger,
-        CompressRequest, CompressStatus, CompressWorkflow, DestinationCasPrecondition,
-        DraftReviewerPort, LossEntry, LossManifest, ReviewPromptContext, ReviewerAction,
+        BrokeredCasWritePort, BrokeredCasWriteRequest, CasPublicationCapability, CompressConfig,
+        CompressProtocolLedger, CompressRequest, CompressStatus, CompressWorkflow,
+        DestinationCasPrecondition, DraftReviewerPort, LossEntry, LossManifest,
+        ReviewPromptContext, ReviewerAction,
     },
     jfind::{
         BrokeredHttpJudge, BrokeredHttpJudgeConfig, HeatRange, JfindConfig, JfindCoverage,
@@ -152,6 +153,10 @@ impl HostCapProxy for RecordingHostFs {
 
 #[async_trait]
 impl BrokeredCasWritePort for RecordingHostFs {
+    fn supports_cas_capability(&self, _capability: CasPublicationCapability) -> bool {
+        true
+    }
+
     async fn fs_write_cas(
         &self,
         req: BrokeredCasWriteRequest,
