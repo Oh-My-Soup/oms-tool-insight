@@ -1,16 +1,15 @@
 //! Fail-closed CAS capability and deterministic cross-instance/root-lock regression tests.
 
-#[cfg(unix)]
-use std::process::Command;
 #[cfg(target_os = "linux")]
 use std::{
     io::{BufRead as _, BufReader},
     process::Stdio,
 };
+#[cfg(unix)]
+use std::{process::Command, time::Duration};
 use std::{
     sync::{Arc, Barrier, mpsc},
     thread,
-    time::Duration,
 };
 
 use oms_contracts::{
