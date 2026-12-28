@@ -271,6 +271,21 @@ impl CompressWorkflow {
                 Err(other) => return Err(InsightError::Sdk(other.into_sdk_error())),
             },
         };
+        if let (Some(cas_writer), Some(precondition)) =
+            (self.cas_writer.as_ref(), destination_precondition.as_ref())
+        {
+            let requires_atomic_replace = matches!(
+                precondition,
+                DestinationCasPrecondition::SameAsSource
+                    | DestinationCasPrecondition::MustMatchDigest { .. }
+            );
+            if requires_atomic_replace && !cas_writer.supports_atomic_replace() {
+                return Err(InsightError::Sdk(SdkError::CapabilityDenied(
+                    "configured BrokeredCasWritePort cannot atomically enforce content-version preconditions for replacing an existing file; publish to a new path or use an atomic content-versioned broker"
+                        .to_owned(),
+                )));
+            }
+        }
         let mut ledger = CompressProtocolLedger::new(&loaded.text)?;
         let nonce_hash = sha256_hex(
             format!(
