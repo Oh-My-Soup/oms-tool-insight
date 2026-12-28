@@ -19,7 +19,7 @@ use crate::{
     caps::{
         fs_read_capability, require_non_empty_grants, resolve_root_handle, workspace_read_footprint,
     },
-    error::{sanitize_output_text, truncate_utf8_bytes},
+    error::{sanitize_json_value, sanitize_output_text, truncate_utf8_bytes},
     insight::{
         evidence::{EvidenceLedger, VerificationEvidenceKind, session_scoped_evidence_key},
         graph::{SourceGraph, SymbolKind, fit_budget_rows},
@@ -281,7 +281,7 @@ impl Tool for SurveyTool {
         let capped = truncate_utf8_bytes(&packed, self.limits.max_output_bytes).to_owned();
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: capped }],
-            details_json: json!({
+            details_json: sanitize_json_value(json!({
                 "scope": scope,
                 "files": scoped_files.len(),
                 "tests": test_count,
@@ -289,7 +289,7 @@ impl Tool for SurveyTool {
                 "outgoing_edges": outgoing_edges,
                 "incoming_edges": incoming_edges,
                 "revision": graph.revision,
-            }),
+            })),
             is_error: false,
             artifacts: Vec::new(),
         })
@@ -576,13 +576,13 @@ impl Tool for ChangesTool {
         let capped = truncate_utf8_bytes(&packed, self.limits.max_output_bytes).to_owned();
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: capped }],
-            details_json: json!({
+            details_json: sanitize_json_value(json!({
                 "scope": scope,
                 "changed_files": by_file.len(),
                 "conflicts": conflict_count,
                 "verification_status": verification_status,
                 "revision": verification_revision,
-            }),
+            })),
             is_error: false,
             artifacts: Vec::new(),
         })

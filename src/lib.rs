@@ -13,7 +13,7 @@
 //!   symlinks. Execution surfaces (`verify`, `probe`, `bench`, `environment`, `cleanse`) run
 //!   strictly under [`oms_confinement`] (`SchedulingClass::Exec`, `allow_network = false`, clean
 //!   allowlisted environment, disposable temp directories). `compress` writes ONLY explicitly
-//!   reviewed and approved drafts via [`oms_sdk::HostCapProxy::fs_write`].
+//!   reviewed and approved drafts via atomic content-CAS [`compress::BrokeredCasWritePort`].
 //! - **Bounded Resources & Secret Redaction (`CS-37`, `CS-55`)**: Hard ceilings on indexed file
 //!   counts, per-file byte limits, verified passage counts, parallel cleanse workers, output
 //!   bytes, and timeouts, with automatic credential scrubbing across diagnostics and evidence.
@@ -46,7 +46,8 @@ pub use confined_exec::{
     validate_finite_rlimits,
 };
 pub use error::{
-    InsightError, REDACTED_MARKER, sanitize_output_text, scrub_secrets, truncate_utf8_bytes,
+    InsightError, REDACTED_MARKER, sanitize_json_value, sanitize_output_text, scrub_secrets,
+    truncate_utf8_bytes,
 };
 pub use insight::{
     BenchTool, BrokeredCheckSpec, ChangesTool, ContextDeltaTool, ContractTool, DigestTool,

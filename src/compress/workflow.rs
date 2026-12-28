@@ -1,22 +1,28 @@
 //! Multi-round compression workflow enforcing review-before-approve and writing ONLY approved
-//! drafts strictly through [`oms_sdk::HostCapProxy::fs_write`].
+//! drafts strictly through an atomic content-CAS [`BrokeredCasWritePort`].
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use oms_contracts::{RelativeResourcePath, ResourceHandleId, ToolInvocation};
-use oms_sdk::{EpochSnapshot, HostFsWriteRequest, SdkError, ToolExecutionContext};
+use oms_sdk::{EpochSnapshot, SdkError, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     caps::{require_fs_read, require_fs_write, require_non_empty_grants},
-    compress::model::{CompressProtocolLedger, CompressRound, CompressStatus, LossManifest},
+    compress::{
+        cas::{
+            BrokeredCasWritePort, BrokeredCasWriteRequest, ContentCasPrecondition,
+            DestinationCasPrecondition, SourceCasPrecondition,
+        },
+        model::{CompressProtocolLedger, CompressRound, CompressStatus, LossManifest},
+    },
     error::InsightError,
     limits::{
         DEFAULT_MAX_COMPRESS_ROUNDS, HARD_MAX_COMPRESS_ROUNDS, InsightLimits,
         MAX_COMPRESS_DOCUMENT_BYTES,
     },
-    workspace_fs::{BrokeredWorkspaceReader, sha256_hex},
+    workspace_fs::{BrokeredWorkspaceReader, CheckedReadError, sha256_hex},
 };
 
 /// Context presented to [`DraftReviewerPort::review_round`] after each submitted draft.
@@ -112,8 +118,8 @@ pub struct CompressRequest {
     pub root_handle: ResourceHandleId,
     /// Workspace-relative source file path read via `HostCapProxy::fs_read`.
     pub source_path: RelativeResourcePath,
-    /// Optional workspace-relative output path written via `HostCapProxy::fs_write` ONLY on
-    /// explicit approval (`None` returns approved text without writing).
+    /// Optional workspace-relative output path written via [`BrokeredCasWritePort::fs_write_cas`]
+    /// ONLY on explicit approval (`None` returns approved text without writing).
     pub output_path: Option<RelativeResourcePath>,
     /// Allow overwriting an existing output file (e.g. in-place compression).
     pub overwrite: bool,
@@ -137,10 +143,11 @@ pub struct CompressOutcome {
     /// Lowercase hex SHA-256 digest bound to the exact approved output bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_digest: Option<String>,
-    /// Destination path written via `HostCapProxy::fs_write` (ONLY set on approval).
+    /// Destination path written via [`BrokeredCasWritePort::fs_write_cas`] (ONLY set on approval).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_path: Option<String>,
-    /// Number of bytes written via `HostCapProxy::fs_write` (`0` unless approved and written).
+    /// Number of bytes written via [`BrokeredCasWritePort::fs_write_cas`] (`0` unless approved and
+    /// written).
     pub bytes_written: u64,
     /// Reviewer approval verdict when approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,26 +155,45 @@ pub struct CompressOutcome {
 }
 
 /// Multi-round prose/prompt compression orchestrator enforcing fail-closed capability checks and
-/// approved-only brokered writes.
+/// approved-only atomic content-CAS brokered writes.
 pub struct CompressWorkflow {
     config: CompressConfig,
     reviewer: Arc<dyn DraftReviewerPort>,
+    cas_writer: Option<Arc<dyn BrokeredCasWritePort>>,
 }
 
 impl CompressWorkflow {
     /// Construct a [`CompressWorkflow`] backed by `reviewer`.
+    ///
+    /// Without a configured [`BrokeredCasWritePort`] (see [`Self::with_cas_writer`]), dry-run
+    /// requests (`output_path: None`) succeed while any publication request (`output_path: Some`)
+    /// fails closed rather than falling back to unconditional `HostCapProxy::fs_write`.
     pub fn new(config: CompressConfig, reviewer: Arc<dyn DraftReviewerPort>) -> Self {
-        Self { config, reviewer }
+        Self {
+            config,
+            reviewer,
+            cas_writer: None,
+        }
     }
 
-    /// Execute the full read -> rewrite -> review -> approve -> brokered write workflow.
+    /// Attach the atomic content-CAS broker [`BrokeredCasWritePort`] used to persist explicitly
+    /// approved drafts.
+    pub fn with_cas_writer(mut self, cas_writer: Arc<dyn BrokeredCasWritePort>) -> Self {
+        self.cas_writer = Some(cas_writer);
+        self
+    }
+
+    /// Execute the full read -> rewrite -> review -> approve -> atomic CAS brokered write workflow.
     ///
     /// Security invariants:
     /// - Fails closed with [`InsightError::Sdk`] wrapping [`oms_sdk::SdkError::CapabilityDenied`]
-    ///   whenever `invocation.granted_capabilities` is empty or lacks matching `FsRead` (and
-    ///   `FsWrite` when writing an approved output).
-    /// - Never calls `HostCapProxy::fs_write` unless the latest draft passed a review turn and
-    ///   received an explicit [`ReviewerAction::Approve`].
+    ///   whenever `invocation.granted_capabilities` is empty, lacks matching `FsRead` (and
+    ///   `FsWrite` when writing an approved output), or attempts publication without a configured
+    ///   [`BrokeredCasWritePort`].
+    /// - Never calls [`BrokeredCasWritePort::fs_write_cas`] unless the latest draft passed a review
+    ///   turn and received an explicit [`ReviewerAction::Approve`].
+    /// - Never performs an unconditional `HostCapProxy::fs_write`; every write carries the exact
+    ///   source and destination [`ContentCasPrecondition`] enforced atomically by the broker.
     pub async fn run(
         &self,
         request: &CompressRequest,
@@ -189,6 +215,20 @@ impl CompressWorkflow {
             });
         }
 
+        if let Some(dest_path) = &request.output_path {
+            if dest_path == &request.source_path && !request.overwrite {
+                return Err(InsightError::invalid_argument(
+                    "overwrite",
+                    "in-place compression requires `overwrite: true`",
+                ));
+            }
+            if self.cas_writer.is_none() {
+                return Err(InsightError::Sdk(SdkError::CapabilityDenied(
+                    "compress publication requires a configured BrokeredCasWritePort for atomic content CAS (unconditional HostCapProxy::fs_write is refused)".to_owned(),
+                )));
+            }
+        }
+
         let max_doc_bytes_u64 = u64::try_from(MAX_COMPRESS_DOCUMENT_BYTES).unwrap_or(u64::MAX);
         require_fs_read(
             invocation,
@@ -207,8 +247,30 @@ impl CompressWorkflow {
             .read_utf8_file(&request.source_path, MAX_COMPRESS_DOCUMENT_BYTES)
             .await?;
         let initial_source_raw_digest = loaded.raw_digest.clone();
-        let initial_source_digest = loaded.digest.clone();
         let initial_source_bytes = loaded.byte_size;
+
+        // Capture the expected destination precondition prior to review so concurrent destination
+        // creation or modification is also detected atomically at commit time.
+        let destination_precondition = match &request.output_path {
+            None => None,
+            Some(dest_path) if dest_path == &request.source_path => {
+                Some(DestinationCasPrecondition::SameAsSource)
+            }
+            Some(_) if !request.overwrite => Some(DestinationCasPrecondition::MustNotExist),
+            Some(dest_path) => match reader
+                .read_raw_bytes_checked(dest_path, MAX_COMPRESS_DOCUMENT_BYTES)
+                .await
+            {
+                Ok(existing) => Some(DestinationCasPrecondition::MustMatchDigest {
+                    expected_sha256: existing.raw_digest,
+                    expected_bytes: existing.byte_size,
+                }),
+                Err(CheckedReadError::Sdk(SdkError::NotFound(_))) => {
+                    Some(DestinationCasPrecondition::MustNotExist)
+                }
+                Err(other) => return Err(InsightError::Sdk(other.into_sdk_error())),
+            },
+        };
         let mut ledger = CompressProtocolLedger::new(&loaded.text)?;
         let nonce_hash = sha256_hex(
             format!(
@@ -328,10 +390,10 @@ impl CompressWorkflow {
         let mut approved_digest = None;
 
         // STRICT INVARIANTS:
-        // 1. Persist ONLY when explicitly approved, strictly via HostCapProxy::fs_write.
+        // 1. Persist ONLY when explicitly approved, strictly via BrokeredCasWritePort::fs_write_cas.
         // 2. Write the EXACT reviewed and approved bytes verbatim (zero post-review mutation).
-        // 3. Enforce source digest compare-and-swap (CAS) before publishing so concurrent edits
-        //    or growth on the source file fail closed without overwriting.
+        // 3. Enforce source & destination preconditions atomically inside the brokered write so no
+        //    check-then-write race can overwrite concurrent edits.
         if status == CompressStatus::Approved {
             if let Some((exact_text, bound_digest)) = ledger.approved_output()? {
                 let exact_bytes = exact_text.as_bytes().to_vec();
@@ -366,41 +428,34 @@ impl CompressWorkflow {
                     let byte_len = u64::try_from(exact_bytes.len()).unwrap_or(u64::MAX);
                     require_fs_write(invocation, &request.root_handle, dest_path, byte_len)?;
 
-                    // Source compare-and-swap before publication.
-                    let current_source = reader
-                        .read_utf8_file(&request.source_path, MAX_COMPRESS_DOCUMENT_BYTES)
-                        .await
-                        .map_err(|error| match error {
-                            SdkError::CapabilityDenied(_)
-                            | SdkError::Cancelled(_)
-                            | SdkError::StaleEpoch(_)
-                            | SdkError::FenceConflict(_) => InsightError::Sdk(error),
-                            other => InsightError::Sdk(SdkError::FenceConflict(format!(
-                                "source CAS re-read failed for `{}` before publication: {other}",
-                                request.source_path.as_str()
-                            ))),
-                        })?;
-                    if current_source.raw_digest != initial_source_raw_digest
-                        || current_source.digest != initial_source_digest
-                        || current_source.byte_size != initial_source_bytes
-                    {
-                        return Err(InsightError::Sdk(SdkError::FenceConflict(format!(
-                            "source `{}` changed during compression review (expected digest {}, observed {}); refusing to publish",
-                            request.source_path.as_str(),
-                            initial_source_raw_digest,
-                            current_source.raw_digest
-                        ))));
-                    }
+                    let cas_writer = self.cas_writer.as_ref().ok_or_else(|| {
+                        InsightError::Sdk(SdkError::CapabilityDenied(
+                            "compress publication requires a configured BrokeredCasWritePort"
+                                .to_owned(),
+                        ))
+                    })?;
+                    let dest_precondition = destination_precondition.ok_or_else(|| {
+                        InsightError::protocol_violation(
+                            "missing destination CAS precondition prior to brokered commit",
+                        )
+                    })?;
 
                     let epochs = EpochSnapshot::from_invocation(invocation);
-                    let write_resp = ctx
-                        .host_caps
-                        .fs_write(HostFsWriteRequest {
+                    let write_resp = cas_writer
+                        .fs_write_cas(BrokeredCasWriteRequest {
                             root_handle: request.root_handle.clone(),
                             relative_path: dest_path.clone(),
                             content: exact_bytes,
                             create_parents: false,
                             overwrite: request.overwrite,
+                            precondition: ContentCasPrecondition {
+                                source: SourceCasPrecondition {
+                                    source_path: request.source_path.clone(),
+                                    expected_sha256: initial_source_raw_digest.clone(),
+                                    expected_bytes: initial_source_bytes,
+                                },
+                                destination: dest_precondition,
+                            },
                             lease_epoch: epochs.lease_epoch,
                             policy_epoch: epochs.policy_epoch,
                             capability_epoch: epochs.capability_epoch,

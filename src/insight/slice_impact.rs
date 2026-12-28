@@ -15,7 +15,7 @@ use crate::{
     caps::{
         fs_read_capability, require_non_empty_grants, resolve_root_handle, workspace_read_footprint,
     },
-    error::{sanitize_output_text, truncate_utf8_bytes},
+    error::{sanitize_json_value, sanitize_output_text, truncate_utf8_bytes},
     insight::graph::{SourceGraph, SymbolDeclaration, SymbolKind, fit_budget_rows},
     limits::InsightLimits,
     workspace_fs::BrokeredWorkspaceReader,
@@ -254,13 +254,13 @@ impl Tool for SliceTool {
         let capped = truncate_utf8_bytes(&packed, self.limits.max_output_bytes).to_owned();
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: capped }],
-            details_json: json!({
+            details_json: sanitize_json_value(json!({
                 "target": target,
                 "dependencies_count": deps.len(),
                 "callers_count": caller_count,
                 "revision": graph.revision,
                 "gaps": gaps,
-            }),
+            })),
             is_error: false,
             artifacts: Vec::new(),
         })
@@ -461,7 +461,7 @@ impl Tool for ImpactTool {
         let capped = truncate_utf8_bytes(&packed, self.limits.max_output_bytes).to_owned();
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: capped }],
-            details_json: json!({
+            details_json: sanitize_json_value(json!({
                 "target": decl,
                 "direct_consumers": direct_consumers,
                 "transitive_consumers": transitive_consumers,
@@ -470,7 +470,7 @@ impl Tool for ImpactTool {
                 "boundaries": detected_boundaries.into_iter().collect::<Vec<_>>(),
                 "revision": graph.revision,
                 "gaps": gaps,
-            }),
+            })),
             is_error: false,
             artifacts: Vec::new(),
         })

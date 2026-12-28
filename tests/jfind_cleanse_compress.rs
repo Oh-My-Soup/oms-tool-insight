@@ -31,7 +31,8 @@ use oms_tool_insight::{
         RepairWorkerOutcome, RepairWorkerPort, StreamDiagnosticParser,
     },
     compress::{
-        CompressConfig, CompressProtocolLedger, CompressRequest, CompressStatus, CompressWorkflow,
+        BrokeredCasWritePort, BrokeredCasWriteRequest, CompressConfig, CompressProtocolLedger,
+        CompressRequest, CompressStatus, CompressWorkflow, DestinationCasPrecondition,
         DraftReviewerPort, LossEntry, LossManifest, ReviewPromptContext, ReviewerAction,
     },
     jfind::{
@@ -40,6 +41,7 @@ use oms_tool_insight::{
         LexicalPriorRanker, Passage, PassageJudgePort, StaticJudgeDnsResolver, is_forbidden_ip,
     },
     sanitize_output_text, scrub_secrets,
+    workspace_fs::sha256_hex,
 };
 use serde_json::json;
 
@@ -142,6 +144,58 @@ impl HostCapProxy for RecordingHostFs {
             .lock()
             .unwrap()
             .insert(req.relative_path.as_str().to_owned(), req.content);
+        Ok(HostFsWriteResponse {
+            bytes_written: written,
+        })
+    }
+}
+
+#[async_trait]
+impl BrokeredCasWritePort for RecordingHostFs {
+    async fn fs_write_cas(
+        &self,
+        req: BrokeredCasWriteRequest,
+    ) -> Result<HostFsWriteResponse, SdkError> {
+        let mut guard = self.files.lock().unwrap();
+        let Some(src_bytes) = guard.get(req.precondition.source.source_path.as_str()) else {
+            return Err(SdkError::FenceConflict("source missing".to_owned()));
+        };
+        if u64::try_from(src_bytes.len()).unwrap_or(u64::MAX)
+            != req.precondition.source.expected_bytes
+            || sha256_hex(src_bytes) != req.precondition.source.expected_sha256
+        {
+            return Err(SdkError::FenceConflict(
+                "source digest mismatch in atomic CAS".to_owned(),
+            ));
+        }
+        match &req.precondition.destination {
+            DestinationCasPrecondition::SameAsSource => {}
+            DestinationCasPrecondition::MustNotExist => {
+                if guard.contains_key(req.relative_path.as_str()) {
+                    return Err(SdkError::FenceConflict(
+                        "destination already exists".to_owned(),
+                    ));
+                }
+            }
+            DestinationCasPrecondition::MustMatchDigest {
+                expected_sha256,
+                expected_bytes,
+            } => {
+                let Some(dest_bytes) = guard.get(req.relative_path.as_str()) else {
+                    return Err(SdkError::FenceConflict("destination missing".to_owned()));
+                };
+                if u64::try_from(dest_bytes.len()).unwrap_or(u64::MAX) != *expected_bytes
+                    || sha256_hex(dest_bytes) != *expected_sha256
+                {
+                    return Err(SdkError::FenceConflict(
+                        "destination digest mismatch in atomic CAS".to_owned(),
+                    ));
+                }
+            }
+        }
+        self.write_calls.fetch_add(1, Ordering::SeqCst);
+        let written = u64::try_from(req.content.len()).unwrap_or(0);
+        guard.insert(req.relative_path.as_str().to_owned(), req.content);
         Ok(HostFsWriteResponse {
             bytes_written: written,
         })
@@ -913,7 +967,8 @@ async fn compress_workflow_writes_only_approved_draft_via_host_cap_proxy_and_blo
             verdict: "Meaning preserved cleanly.".to_owned(),
         }]),
     });
-    let workflow = CompressWorkflow::new(CompressConfig::default(), approving_reviewer);
+    let workflow = CompressWorkflow::new(CompressConfig::default(), approving_reviewer)
+        .with_cas_writer(Arc::clone(&fs) as Arc<dyn BrokeredCasWritePort>);
     let req = CompressRequest {
         root_handle: root_handle.clone(),
         source_path: source_path.clone(),
@@ -934,7 +989,7 @@ async fn compress_workflow_writes_only_approved_draft_via_host_cap_proxy_and_blo
     ));
     assert_eq!(fs.write_count(), 0);
 
-    // Case 2: Unapproved run NEVER invokes HostCapProxy::fs_write.
+    // Case 2: Unapproved run NEVER invokes atomic CAS write.
     let unapproved_reviewer = Arc::new(ScriptedReviewer {
         initial: ReviewerAction::Rewrite {
             text: "Short draft.".to_owned(),
@@ -944,7 +999,8 @@ async fn compress_workflow_writes_only_approved_draft_via_host_cap_proxy_and_blo
             reason: "dropped critical detail".to_owned(),
         }]),
     });
-    let unapproved_wf = CompressWorkflow::new(CompressConfig::default(), unapproved_reviewer);
+    let unapproved_wf = CompressWorkflow::new(CompressConfig::default(), unapproved_reviewer)
+        .with_cas_writer(Arc::clone(&fs) as Arc<dyn BrokeredCasWritePort>);
     let unapproved_out = unapproved_wf
         .run(
             &req,
@@ -971,7 +1027,7 @@ async fn compress_workflow_writes_only_approved_draft_via_host_cap_proxy_and_blo
     ));
     assert_eq!(fs.write_count(), 0);
 
-    // Case 4: Approved run WITH FsRead + FsWrite writes approved text via HostCapProxy::fs_write.
+    // Case 4: Approved run WITH FsRead + FsWrite writes approved text via atomic CAS writer.
     let approved_reviewer_2 = Arc::new(ScriptedReviewer {
         initial: ReviewerAction::Rewrite {
             text: "Check capability grants before every operation.".to_owned(),
@@ -981,7 +1037,8 @@ async fn compress_workflow_writes_only_approved_draft_via_host_cap_proxy_and_blo
             verdict: "Exact behavior preserved.".to_owned(),
         }]),
     });
-    let approved_wf = CompressWorkflow::new(CompressConfig::default(), approved_reviewer_2);
+    let approved_wf = CompressWorkflow::new(CompressConfig::default(), approved_reviewer_2)
+        .with_cas_writer(Arc::clone(&fs) as Arc<dyn BrokeredCasWritePort>);
     let outcome = approved_wf
         .run(
             &req,

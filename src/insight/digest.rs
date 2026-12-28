@@ -16,7 +16,7 @@ use crate::{
     caps::{
         fs_read_capability, require_non_empty_grants, resolve_root_handle, workspace_read_footprint,
     },
-    error::{sanitize_output_text, truncate_utf8_bytes},
+    error::{sanitize_json_value, sanitize_output_text, truncate_utf8_bytes},
     insight::graph::fit_budget_rows,
     limits::InsightLimits,
     workspace_fs::BrokeredWorkspaceReader,
@@ -314,12 +314,12 @@ impl Tool for DigestTool {
         let capped = truncate_utf8_bytes(&packed, self.limits.max_output_bytes).to_owned();
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: capped }],
-            details_json: json!({
+            details_json: sanitize_json_value(json!({
                 "source": source_path.as_str(),
                 "groups": groups.len(),
                 "error_groups": error_groups,
                 "omitted": omitted,
-            }),
+            })),
             is_error: false,
             artifacts: Vec::new(),
         })

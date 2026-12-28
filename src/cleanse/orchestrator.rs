@@ -25,11 +25,12 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanseRunStatus {
-    /// Final verification pass reported zero remaining diagnostics.
+    /// Final verification pass executed every required checker cleanly with zero skipped checkers
+    /// and zero remaining diagnostics.
     Clean,
-    /// Diagnostics remained after all repair workers settled.
+    /// Diagnostics remained or a required checker failed/timed out/truncated after repairs settled.
     Stalled,
-    /// No runnable checkers were available for the workspace.
+    /// One or more required project checkers were unavailable/skipped on this host.
     Unsupported,
     /// Run stopped due to cooperative cancellation.
     Cancelled,
@@ -162,15 +163,17 @@ impl CleanseOrchestrator {
         }
         let (plans, skipped) = discovery.discover(options)?;
         if plans.is_empty() {
+            let mut report = CleanseDiagnosticReport {
+                checks: Vec::new(),
+                diagnostics: Vec::new(),
+                skipped,
+                incomplete_reasons: Vec::new(),
+            };
+            report.ensure_skipped_reasons_recorded();
             return Ok(CleanseLoopResult {
                 status: CleanseRunStatus::Unsupported,
                 workers_dispatched: 0,
-                report: CleanseDiagnosticReport {
-                    checks: Vec::new(),
-                    diagnostics: Vec::new(),
-                    skipped,
-                    incomplete_reasons: Vec::new(),
-                },
+                report,
                 outcomes: Vec::new(),
             });
         }
@@ -178,7 +181,8 @@ impl CleanseOrchestrator {
     }
 
     /// Execute explicit checker `plans`, repair findings in parallel across disjoint files, and
-    /// run a verification pass requiring every required checker in `plans` to exit zero cleanly.
+    /// run a verification pass requiring every required checker (both runnable `plans` and any
+    /// required `skipped` checkers) to exit zero cleanly before declaring [`CleanseRunStatus::Clean`].
     pub async fn run_plans(
         &self,
         discovery: &CheckerDiscovery,
@@ -195,19 +199,29 @@ impl CleanseOrchestrator {
             });
         }
         if plans.is_empty() {
+            let mut report = CleanseDiagnosticReport {
+                checks: Vec::new(),
+                diagnostics: Vec::new(),
+                skipped,
+                incomplete_reasons: Vec::new(),
+            };
+            report.ensure_skipped_reasons_recorded();
             return Ok(CleanseLoopResult {
                 status: CleanseRunStatus::Unsupported,
                 workers_dispatched: 0,
-                report: CleanseDiagnosticReport {
-                    checks: Vec::new(),
-                    diagnostics: Vec::new(),
-                    skipped,
-                    incomplete_reasons: Vec::new(),
-                },
+                report,
                 outcomes: Vec::new(),
             });
         }
-        let required_ids: Vec<String> = plans.iter().map(|plan| plan.id.clone()).collect();
+        let mut required_ids: Vec<String> = plans.iter().map(|plan| plan.id.clone()).collect();
+        let mut skipped_required_ids = BTreeSet::new();
+        for skip in &skipped {
+            let req_id = skip.effective_id().to_owned();
+            skipped_required_ids.insert(req_id.clone());
+            if !required_ids.contains(&req_id) {
+                required_ids.push(req_id);
+            }
+        }
         let initial_report = discovery
             .run_plans(
                 plans,
@@ -238,11 +252,18 @@ impl CleanseOrchestrator {
                 .filter(|req_id| !ran_ids.contains(req_id.as_str()))
                 .collect();
             if !missing.is_empty() {
+                let all_missing_were_skipped = missing
+                    .iter()
+                    .all(|req_id| skipped_required_ids.contains(req_id));
                 result.report.incomplete_reasons.push(format!(
                     "required checker(s) did not complete cleanly: {}",
                     missing.join(", ")
                 ));
-                result.status = CleanseRunStatus::Stalled;
+                result.status = if all_missing_were_skipped {
+                    CleanseRunStatus::Unsupported
+                } else {
+                    CleanseRunStatus::Stalled
+                };
             }
         }
         Ok(result)
@@ -252,7 +273,7 @@ impl CleanseOrchestrator {
     /// run `verify_fn` afterward to determine final [`CleanseRunStatus`].
     pub async fn run_from_report<VerifyFn, VerifyFut>(
         &self,
-        initial_report: CleanseDiagnosticReport,
+        mut initial_report: CleanseDiagnosticReport,
         cancel: CancelSignal,
         verify_fn: VerifyFn,
     ) -> Result<CleanseLoopResult, InsightError>
@@ -260,6 +281,7 @@ impl CleanseOrchestrator {
         VerifyFn: FnOnce() -> VerifyFut,
         VerifyFut: std::future::Future<Output = Result<CleanseDiagnosticReport, InsightError>>,
     {
+        initial_report.ensure_skipped_reasons_recorded();
         if cancel.is_cancelled() || initial_report.any_cancelled() {
             return Ok(CleanseLoopResult {
                 status: CleanseRunStatus::Cancelled,
@@ -277,8 +299,9 @@ impl CleanseOrchestrator {
             });
         }
         if initial_report.diagnostics.is_empty() {
-            let status = if initial_report.checks.is_empty()
-                && initial_report.incomplete_reasons.is_empty()
+            let status = if initial_report.is_unsupported_due_to_skips()
+                || (initial_report.checks.is_empty()
+                    && initial_report.incomplete_reasons.is_empty())
             {
                 CleanseRunStatus::Unsupported
             } else {
@@ -399,11 +422,14 @@ impl CleanseOrchestrator {
             });
         }
 
-        let verified = verify_fn().await?;
+        let mut verified = verify_fn().await?;
+        verified.ensure_skipped_reasons_recorded();
         let status = if cancel.is_cancelled() || verified.any_cancelled() {
             CleanseRunStatus::Cancelled
         } else if verified.is_verified_clean() {
             CleanseRunStatus::Clean
+        } else if verified.is_unsupported_due_to_skips() {
+            CleanseRunStatus::Unsupported
         } else {
             CleanseRunStatus::Stalled
         };

@@ -18,7 +18,7 @@ use crate::{
         require_network_connect, require_non_empty_grants, require_secret_use, resolve_root_handle,
         secret_use_capability, workspace_read_footprint,
     },
-    error::{InsightError, sanitize_output_text, truncate_utf8_bytes},
+    error::{InsightError, sanitize_json_value, sanitize_output_text, truncate_utf8_bytes},
     jfind::{
         judge::{JudgeFilenameCandidate, JudgeSketchCard, LexicalFallbackJudge, PassageJudgePort},
         lexical::{HeatRange, LexicalPriorRanker, Passage},
@@ -671,9 +671,9 @@ impl Tool for JfindTool {
     ) -> Result<ToolOutput, SdkError> {
         let result = self.search(&invocation, &ctx).await?;
         let text = render_jfind_report(&result, self.config.limits.clamped().max_output_bytes);
-        let details_json = serde_json::to_value(&result).map_err(|error| {
+        let details_json = sanitize_json_value(serde_json::to_value(&result).map_err(|error| {
             SdkError::Internal(format!("failed to serialize jfind result: {error}"))
-        })?;
+        })?);
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text }],
             details_json,

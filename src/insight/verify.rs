@@ -29,7 +29,7 @@ use crate::{
     confined_exec::{
         ConfinedCommandRequest, ConfinedExecPort, ProgramAllowlist, validate_direct_executable,
     },
-    error::{sanitize_output_text, truncate_utf8_bytes},
+    error::{sanitize_json_value, sanitize_output_text, truncate_utf8_bytes},
     insight::evidence::{
         EvidenceLedger, RecordVerificationInput, VerificationEvidenceKind,
         session_scoped_evidence_key,
@@ -409,28 +409,36 @@ impl Tool for VerifyTool {
                 if gate { "gate plan" } else { "plan" },
                 checks.len()
             )];
+            let mut check_summaries = Vec::with_capacity(checks.len());
             for (idx, check) in checks.iter().enumerate() {
                 lines.push(format!(
-                    "#{} [{}] {} {}",
+                    "#{} [{}] {} ({} arg(s))",
                     idx.saturating_add(1),
                     check.cwd,
                     check.program,
-                    check.args.join(" ")
+                    check.args.len()
                 ));
+                check_summaries.push(json!({
+                    "program": check.program,
+                    "cwd": check.cwd,
+                    "parser": check.parser,
+                    "ecosystem": check.ecosystem,
+                    "arg_count": check.args.len(),
+                }));
             }
             return Ok(ToolOutput {
                 content_blocks: vec![ContentBlock::Text {
                     text: sanitize_output_text(&lines.join("\n")),
                 }],
-                details_json: json!({
+                details_json: sanitize_json_value(json!({
                     "mode": "plan",
                     "evidence_kind": evidence_kind.as_str(),
                     "revision": revision,
                     "selection_hash": selection_hash,
                     "covered_paths": covered_paths,
                     "uncovered_paths": uncovered_requested,
-                    "checks": checks,
-                }),
+                    "checks": check_summaries,
+                })),
                 is_error: false,
                 artifacts: Vec::new(),
             });
@@ -447,7 +455,7 @@ impl Tool for VerifyTool {
                 ));
                 return Ok(ToolOutput {
                     content_blocks: vec![ContentBlock::Text { text }],
-                    details_json: json!({
+                    details_json: sanitize_json_value(json!({
                         "mode": "reused",
                         "evidence_kind": reused.evidence_kind.as_str(),
                         "revision": revision,
@@ -455,7 +463,7 @@ impl Tool for VerifyTool {
                         "covered_paths": reused.paths,
                         "passed": true,
                         "reused": true,
-                    }),
+                    })),
                     is_error: false,
                     artifacts: Vec::new(),
                 });
@@ -514,9 +522,9 @@ impl Tool for VerifyTool {
                 "signal".to_owned()
             };
             lines.push(format!(
-                "#{num} {} {}: {status_text} ({}ms)",
+                "#{num} {} ({} arg(s)): {status_text} ({}ms)",
                 check.program,
-                check.args.join(" "),
+                check.args.len(),
                 result.duration_ms
             ));
 
@@ -651,7 +659,7 @@ impl Tool for VerifyTool {
         let capped = truncate_utf8_bytes(&rendered, self.limits.max_output_bytes).to_owned();
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: capped }],
-            details_json: json!({
+            details_json: sanitize_json_value(json!({
                 "mode": if gate { "gate" } else { "verify" },
                 "evidence_kind": evidence_kind.as_str(),
                 "revision": revision,
@@ -662,7 +670,7 @@ impl Tool for VerifyTool {
                 "complete": complete,
                 "reused": false,
                 "failures": failure_map.len(),
-            }),
+            })),
             is_error: any_failed || !complete,
             artifacts: Vec::new(),
         })
@@ -923,7 +931,8 @@ fn select_brokered_commands(
             continue;
         }
         return Err(SdkError::CapabilityDenied(format!(
-            "verify command `{program}` is neither a discovered workspace check nor an explicitly brokered check"
+            "verify command `{}` is neither a discovered workspace check nor an explicitly brokered check",
+            sanitize_output_text(program)
         )));
     }
     Ok(checks)

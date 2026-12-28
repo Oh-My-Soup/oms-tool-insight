@@ -22,7 +22,7 @@ use crate::{
         ConfinedCommandRequest, ConfinedExecPort, ProgramAllowlist, create_private_temp_dir,
         validate_direct_executable,
     },
-    error::{estimate_tokens, sanitize_output_text, truncate_utf8_bytes},
+    error::{estimate_tokens, sanitize_json_value, sanitize_output_text, truncate_utf8_bytes},
     limits::{InsightLimits, MAX_PROBE_FILES, MAX_PROBE_OUTPUT_BYTES, MAX_PROBE_STEPS},
 };
 
@@ -348,11 +348,11 @@ impl Tool for ProbeTool {
         let capped = truncate_utf8_bytes(&rendered, self.limits.max_output_bytes).to_owned();
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: capped }],
-            details_json: json!({
+            details_json: sanitize_json_value(json!({
                 "steps": input.steps.len(),
                 "total_tokens": total_tokens,
                 "failed": failed_steps,
-            }),
+            })),
             is_error: failed_steps > 0,
             artifacts: Vec::new(),
         })

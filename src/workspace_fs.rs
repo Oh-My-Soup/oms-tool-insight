@@ -415,7 +415,7 @@ impl<'call> BrokeredWorkspaceReader<'call> {
             .map_err(CheckedReadError::into_sdk_error)
     }
 
-    pub(super) async fn read_raw_bytes_checked(
+    pub(crate) async fn read_raw_bytes_checked(
         &self,
         relative_path: &RelativeResourcePath,
         max_bytes: usize,
@@ -786,13 +786,13 @@ impl<'call> BrokeredWorkspaceReader<'call> {
     }
 }
 
-pub(super) struct RawFileRead {
+pub(crate) struct RawFileRead {
     pub(super) bytes: Vec<u8>,
-    pub(super) raw_digest: String,
-    pub(super) byte_size: u64,
+    pub(crate) raw_digest: String,
+    pub(crate) byte_size: u64,
 }
 
-pub(super) enum CheckedReadError {
+pub(crate) enum CheckedReadError {
     TruncatedOrOversized(String),
     SizeRace(String),
     NonUtf8(String),
@@ -800,7 +800,7 @@ pub(super) enum CheckedReadError {
 }
 
 impl CheckedReadError {
-    fn into_sdk_error(self) -> SdkError {
+    pub(crate) fn into_sdk_error(self) -> SdkError {
         match self {
             Self::TruncatedOrOversized(msg) | Self::NonUtf8(msg) => SdkError::InvalidArgument(msg),
             Self::SizeRace(msg) => SdkError::FenceConflict(msg),

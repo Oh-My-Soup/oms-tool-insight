@@ -31,7 +31,7 @@ use oms_contracts::{
     ToolInvocation, TurnId,
 };
 use oms_sdk::{
-    CancelSignal, EarlierSettled, HostCapProxy, HostFsDirEntry, HostFsListRequest,
+    CancelSignal, EarlierSettled, EpochSnapshot, HostCapProxy, HostFsDirEntry, HostFsListRequest,
     HostFsListResponse, HostFsReadRequest, HostFsReadResponse, HostFsWriteRequest,
     HostFsWriteResponse, HttpCredentialBroker, ProgressReporter, SdkError, Tool,
     ToolExecutionContext,
@@ -41,22 +41,25 @@ use oms_tool_insight::{
     BrokeredWorkspaceReader, CHECKER_CARGO_HANDLE, CHECKER_PROGRAM_HANDLE, ConfinedCommandRequest,
     ConfinedCommandResult, ConfinedExecPort, DEFAULT_ROOT_HANDLE, InsightError, InsightLimits,
     InsightPack, InsightPackConfig, JUDGE_SECRET_OPERATION, JfindConfig, JfindTool,
-    JudgeDnsResolver, OmsConfinedExecutor, PassageJudgePort, ProgramAllowlist,
+    JudgeDnsResolver, OmsConfinedExecutor, PassageJudgePort, ProgramAllowlist, REDACTED_MARKER,
     StaticJudgeDnsResolver, TOOLCHAIN_PROGRAM_HANDLE, VerificationEvidenceKind,
     cleanse::{
         CheckerDiscovery, CheckerExecutionState, CheckerPlan, CleanseAssignment,
         CleanseCheckResult, CleanseConfig, CleanseDiagnostic, CleanseDiagnosticReport,
-        CleanseOrchestrator, CleanseRunStatus, CleanseSeverity, ParserKind, RepairWorkerOutcome,
-        RepairWorkerPort,
+        CleanseOrchestrator, CleanseRunStatus, CleanseSeverity, DiscoveryOptions, ParserKind,
+        RepairWorkerOutcome, RepairWorkerPort, SkippedCheck,
     },
     compress::{
-        CompressConfig, CompressRequest, CompressStatus, CompressWorkflow, DraftReviewerPort,
-        LossManifest, ReviewPromptContext, ReviewerAction,
+        BrokeredCasWritePort, BrokeredCasWriteRequest, CompressConfig, CompressRequest,
+        CompressStatus, CompressWorkflow, ConfinedCasRootConfig, ConfinedRootCasWriter,
+        ContentCasPrecondition, DestinationCasPrecondition, DraftReviewerPort, LossManifest,
+        ReviewPromptContext, ReviewerAction, SourceCasPrecondition,
     },
     confined_resource_limits,
     insight::TrackedChangeRecord,
     jfind::JudgeFilenameCandidate,
-    network_connect_capability, secret_use_capability, validate_finite_rlimits,
+    network_connect_capability, sanitize_json_value, secret_use_capability,
+    validate_finite_rlimits,
     workspace_fs::sha256_hex,
 };
 use serde_json::json;
@@ -71,6 +74,7 @@ struct AdversarialHostFs {
     grow_on_second_chunk_for: Mutex<Option<(String, Vec<u8>)>>,
     read_calls: AtomicUsize,
     write_calls: AtomicUsize,
+    cas_write_calls: AtomicUsize,
 }
 
 impl AdversarialHostFs {
@@ -109,6 +113,10 @@ impl AdversarialHostFs {
 
     fn write_count(&self) -> usize {
         self.write_calls.load(Ordering::SeqCst)
+    }
+
+    fn cas_write_count(&self) -> usize {
+        self.cas_write_calls.load(Ordering::SeqCst)
     }
 
     fn read_count(&self) -> usize {
@@ -222,6 +230,60 @@ impl HostCapProxy for AdversarialHostFs {
             .lock()
             .unwrap()
             .insert(req.relative_path.as_str().to_owned(), req.content);
+        Ok(HostFsWriteResponse { bytes_written: len })
+    }
+}
+
+#[async_trait]
+impl BrokeredCasWritePort for AdversarialHostFs {
+    async fn fs_write_cas(
+        &self,
+        req: BrokeredCasWriteRequest,
+    ) -> Result<HostFsWriteResponse, SdkError> {
+        let mut guard = self.files.lock().unwrap();
+        let Some(src_bytes) = guard.get(req.precondition.source.source_path.as_str()) else {
+            return Err(SdkError::FenceConflict(
+                "source missing prior to atomic CAS commit".to_owned(),
+            ));
+        };
+        let observed_src_len = u64::try_from(src_bytes.len()).unwrap_or(u64::MAX);
+        if observed_src_len != req.precondition.source.expected_bytes
+            || sha256_hex(src_bytes) != req.precondition.source.expected_sha256
+        {
+            return Err(SdkError::FenceConflict(
+                "source changed before atomic CAS commit".to_owned(),
+            ));
+        }
+        match &req.precondition.destination {
+            DestinationCasPrecondition::SameAsSource => {}
+            DestinationCasPrecondition::MustNotExist => {
+                if guard.contains_key(req.relative_path.as_str()) {
+                    return Err(SdkError::FenceConflict(
+                        "destination created concurrently before atomic CAS commit".to_owned(),
+                    ));
+                }
+            }
+            DestinationCasPrecondition::MustMatchDigest {
+                expected_sha256,
+                expected_bytes,
+            } => {
+                let Some(dest_bytes) = guard.get(req.relative_path.as_str()) else {
+                    return Err(SdkError::FenceConflict(
+                        "destination removed concurrently before atomic CAS commit".to_owned(),
+                    ));
+                };
+                if u64::try_from(dest_bytes.len()).unwrap_or(u64::MAX) != *expected_bytes
+                    || sha256_hex(dest_bytes) != *expected_sha256
+                {
+                    return Err(SdkError::FenceConflict(
+                        "destination changed concurrently before atomic CAS commit".to_owned(),
+                    ));
+                }
+            }
+        }
+        self.cas_write_calls.fetch_add(1, Ordering::SeqCst);
+        let len = u64::try_from(req.content.len()).unwrap_or(0);
+        guard.insert(req.relative_path.as_str().to_owned(), req.content);
         Ok(HostFsWriteResponse { bytes_written: len })
     }
 }
@@ -456,7 +518,8 @@ async fn brokered_reader_rejects_reported_and_observed_truncation_across_context
     assert!(matches!(contract_err, Err(SdkError::InvalidArgument(_))));
 
     // In-place compress on a >512 KiB file fails closed and NEVER overwrites with a 512 KiB prefix.
-    let wf = CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove));
+    let wf = CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove))
+        .with_cas_writer(Arc::clone(&fs) as Arc<dyn BrokeredCasWritePort>);
     let huge_path = RelativeResourcePath::parse("docs/huge.md").unwrap();
     let compress_err = wf
         .run(
@@ -1381,7 +1444,8 @@ async fn compress_workflow_writes_exact_approved_bytes_without_newline_mutation_
             seen_digest: Arc::clone(&observed_review_digest),
             mutate_on_review: None,
         }),
-    );
+    )
+    .with_cas_writer(Arc::clone(&fs_clean) as Arc<dyn BrokeredCasWritePort>);
     let out = wf_clean
         .run(
             &CompressRequest {
@@ -1412,15 +1476,18 @@ async fn compress_workflow_writes_exact_approved_bytes_without_newline_mutation_
         observed_review_digest.lock().unwrap().as_deref(),
         Some(expected_digest.as_str())
     );
-    // Exact byte-for-byte write — NO trailing newline appended after review!
+    // Exact byte-for-byte write — NO trailing newline appended after review, and ZERO unconditional fs_write!
     assert_eq!(
         fs_clean.read_back("docs/spec.md").as_deref(),
         Some(exact_draft)
     );
     assert_eq!(out.bytes_written, u64::try_from(exact_draft.len()).unwrap());
+    assert_eq!(fs_clean.write_count(), 0);
+    assert_eq!(fs_clean.cas_write_count(), 1);
+    assert_eq!(fs_clean.read_count(), 1);
 
-    // Case 2: Concurrent modification to source during review triggers source CAS FenceConflict
-    // and preserves the concurrent edit without calling fs_write.
+    // Case 2: Concurrent modification to source during review triggers atomic CAS FenceConflict
+    // and preserves the concurrent edit without calling unconditional fs_write.
     let fs_raced = AdversarialHostFs::from_files(&[(
         "docs/spec.md",
         "Original verbose specification document with filler words.",
@@ -1437,7 +1504,8 @@ async fn compress_workflow_writes_exact_approved_bytes_without_newline_mutation_
                 concurrent_content.to_owned(),
             )),
         }),
-    );
+    )
+    .with_cas_writer(Arc::clone(&fs_raced) as Arc<dyn BrokeredCasWritePort>);
     let cas_err = wf_raced
         .run(
             &CompressRequest {
@@ -1462,6 +1530,7 @@ async fn compress_workflow_writes_exact_approved_bytes_without_newline_mutation_
         Err(InsightError::Sdk(SdkError::FenceConflict(_)))
     ));
     assert_eq!(fs_raced.write_count(), 0);
+    assert_eq!(fs_raced.cas_write_count(), 0);
     assert_eq!(
         fs_raced.read_back("docs/spec.md").as_deref(),
         Some(concurrent_content)
@@ -1828,4 +1897,798 @@ fn confined_executor_enforces_finite_fail_closed_rlimits_for_single_and_subproce
     assert!(!policy.allow_network);
     assert!(!policy.allow_unix_sockets);
     validate_finite_rlimits(&policy.rlimits).unwrap();
+}
+
+#[tokio::test]
+async fn cleanse_missing_discovered_checker_never_produces_clean_even_when_other_checker_passes() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("Cargo.toml"),
+        "[package]\nname = \"polyglot\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.path().join("pyproject.toml"),
+        "[project]\nname = \"polyglot\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(workspace.path().join("src")).unwrap();
+    std::fs::write(workspace.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::write(workspace.path().join("app.py"), "x = 1\n").unwrap();
+
+    // Allowlist ONLY `cargo` under `workspace-checker` so `rust-clippy` is runnable while
+    // `python-ruff` is discovered as skipped (unavailable outside workspace).
+    let mut partial_allowlist = ProgramAllowlist::empty();
+    let checker_handle = ResourceHandleId::new(CHECKER_PROGRAM_HANDLE).unwrap();
+    partial_allowlist
+        .allow_direct_executable(checker_handle, "cargo", None)
+        .unwrap();
+
+    let exec = QueueExec::with_responses(vec![ConfinedCommandResult {
+        exit_code: Some(0),
+        stdout: String::new(),
+        stderr: String::new(),
+        truncated: false,
+        timed_out: false,
+        cancelled: false,
+        duration_ms: 8,
+    }]);
+    let discovery = CheckerDiscovery::new(workspace.path(), InsightLimits::default(), exec)
+        .with_allowlist(Arc::new(partial_allowlist.clone()));
+    let (plans, skipped) = discovery.discover(&DiscoveryOptions::default()).unwrap();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].id, "rust-clippy");
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].id, "python-ruff");
+
+    let orchestrator = CleanseOrchestrator::new(CleanseConfig::default(), Arc::new(NoopWorker));
+    let run = orchestrator
+        .run_with_discovery(
+            &discovery,
+            &DiscoveryOptions::default(),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        run.status,
+        CleanseRunStatus::Unsupported,
+        "missing discovered checker must yield Unsupported, NEVER Clean"
+    );
+    assert!(!run.report.is_verified_clean());
+    assert_eq!(run.report.skipped.len(), 1);
+    assert!(
+        run.report
+            .incomplete_reasons
+            .iter()
+            .any(|reason| reason.contains("python-ruff")),
+        "missing checker must be recorded in incomplete_reasons: {:?}",
+        run.report.incomplete_reasons
+    );
+
+    // Even after repair workers fix every diagnostic from the runnable checker, a skipped
+    // required checker on final verification MUST STILL refuse Clean.
+    let repair_exec = QueueExec::with_responses(vec![
+        ConfinedCommandResult {
+            exit_code: Some(1),
+            stdout: r#"{"reason":"compiler-message","message":{"level":"error","message":"bad type","code":{"code":"E0308"},"spans":[{"file_name":"src/lib.rs","line_start":1,"column_start":1,"is_primary":true}]}}"#.to_owned(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 12,
+        },
+        ConfinedCommandResult {
+            exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 9,
+        },
+    ]);
+    let repair_discovery =
+        CheckerDiscovery::new(workspace.path(), InsightLimits::default(), repair_exec)
+            .with_allowlist(Arc::new(partial_allowlist.clone()));
+    let after_repair = orchestrator
+        .run_with_discovery(
+            &repair_discovery,
+            &DiscoveryOptions::default(),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_repair.status, CleanseRunStatus::Unsupported);
+    assert_eq!(after_repair.workers_dispatched, 1);
+    assert!(!after_repair.report.is_verified_clean());
+
+    // Direct report construction with empty incomplete_reasons but a SkippedCheck MUST NOT be Clean.
+    let manual_report = CleanseDiagnosticReport {
+        checks: vec![CleanseCheckResult {
+            id: "rust-clippy".to_owned(),
+            label: "Cargo Clippy".to_owned(),
+            language: "Rust".to_owned(),
+            cwd: ".".to_owned(),
+            command: "cargo clippy".to_owned(),
+            exit_code: Some(0),
+            execution_state: CheckerExecutionState::Exited,
+            truncated: false,
+            parse_incomplete: false,
+            incomplete_reason: None,
+            diagnostics: Vec::new(),
+            duration_ms: 4,
+        }],
+        diagnostics: Vec::new(),
+        skipped: vec![SkippedCheck {
+            id: "python-ruff".to_owned(),
+            label: "Ruff".to_owned(),
+            language: "Python".to_owned(),
+            reason: "executable `ruff` not found outside workspace".to_owned(),
+        }],
+        incomplete_reasons: Vec::new(),
+    };
+    assert!(!manual_report.is_verified_clean());
+    let manual_run = orchestrator
+        .run_from_report(manual_report, CancelSignal::never(), || async {
+            panic!("verify_fn must not run when diagnostics are empty")
+        })
+        .await
+        .unwrap();
+    assert_eq!(manual_run.status, CleanseRunStatus::Unsupported);
+    assert_eq!(manual_run.report.incomplete_reasons.len(), 1);
+
+    // Explicit `only_ids` scoping to the runnable checker excludes unrequested skips and can pass.
+    let scoped_exec = QueueExec::with_responses(vec![ConfinedCommandResult {
+        exit_code: Some(0),
+        stdout: String::new(),
+        stderr: String::new(),
+        truncated: false,
+        timed_out: false,
+        cancelled: false,
+        duration_ms: 5,
+    }]);
+    let scoped_discovery =
+        CheckerDiscovery::new(workspace.path(), InsightLimits::default(), scoped_exec)
+            .with_allowlist(Arc::new(partial_allowlist.clone()));
+    let scoped_run = orchestrator
+        .run_with_discovery(
+            &scoped_discovery,
+            &DiscoveryOptions {
+                include_tests: false,
+                only_ids: vec!["rust-clippy".to_owned()],
+            },
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped_run.status, CleanseRunStatus::Clean);
+    assert_eq!(scoped_run.report.skipped.len(), 0);
+
+    // When a runnable checker fails/times out AND another checker is skipped, status is Stalled.
+    let timeout_exec = QueueExec::with_responses(vec![ConfinedCommandResult {
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        truncated: false,
+        timed_out: true,
+        cancelled: false,
+        duration_ms: 30_000,
+    }]);
+    let timeout_discovery =
+        CheckerDiscovery::new(workspace.path(), InsightLimits::default(), timeout_exec)
+            .with_allowlist(Arc::new(partial_allowlist));
+    let timeout_run = orchestrator
+        .run_with_discovery(
+            &timeout_discovery,
+            &DiscoveryOptions::default(),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(timeout_run.status, CleanseRunStatus::Stalled);
+    assert!(!timeout_run.report.is_verified_clean());
+}
+
+struct GapMutatingCasWrapper {
+    inner: Arc<ConfinedRootCasWriter>,
+    on_before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[async_trait]
+impl BrokeredCasWritePort for GapMutatingCasWrapper {
+    async fn fs_write_cas(
+        &self,
+        req: BrokeredCasWriteRequest,
+    ) -> Result<HostFsWriteResponse, SdkError> {
+        let hook = self.on_before_commit.lock().unwrap().take();
+        if let Some(mutate) = hook {
+            mutate();
+        }
+        self.inner.fs_write_cas(req).await
+    }
+}
+
+#[tokio::test]
+async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional_host_fs_write() {
+    let root_handle = ResourceHandleId::new(DEFAULT_ROOT_HANDLE).unwrap();
+    let source_path = RelativeResourcePath::parse("docs/spec.md").unwrap();
+    let dest_path = RelativeResourcePath::parse("docs/out.md").unwrap();
+
+    // 1. Without a configured BrokeredCasWritePort, publication MUST fail closed (never falling
+    //    back to unconditional HostCapProxy::fs_write), while dry-run (`output_path: None`) works.
+    let mem_fs = AdversarialHostFs::from_files(&[("docs/spec.md", "Verbose source text here.")]);
+    let no_cas_wf = CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove));
+    let no_cas_err = no_cas_wf
+        .run(
+            &CompressRequest {
+                root_handle: root_handle.clone(),
+                source_path: source_path.clone(),
+                output_path: Some(source_path.clone()),
+                overwrite: true,
+            },
+            &make_invocation(
+                "compress",
+                json!({}),
+                vec![fs_read_grant(), fs_write_grant()],
+            ),
+            &make_ctx(
+                Arc::clone(&mem_fs) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await;
+    assert!(matches!(
+        no_cas_err,
+        Err(InsightError::Sdk(SdkError::CapabilityDenied(_)))
+    ));
+    assert_eq!(mem_fs.write_count(), 0);
+
+    let dry_run = no_cas_wf
+        .run(
+            &CompressRequest {
+                root_handle: root_handle.clone(),
+                source_path: source_path.clone(),
+                output_path: None,
+                overwrite: false,
+            },
+            &make_invocation("compress", json!({}), vec![fs_read_grant()]),
+            &make_ctx(
+                Arc::clone(&mem_fs) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry_run.status, CompressStatus::Approved);
+    assert_eq!(dry_run.bytes_written, 0);
+    assert_eq!(mem_fs.write_count(), 0);
+
+    // 2. Real handle-confined ConfinedRootCasWriter commits verbatim on matching digest and
+    //    aborts with FenceConflict when a concurrent edit lands right before broker commit.
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join("docs")).unwrap();
+    let initial_source = "Original specification text with redundant phrasing.";
+    let spec_disk = workspace.path().join("docs/spec.md");
+    std::fs::write(&spec_disk, initial_source).unwrap();
+
+    let epochs = EpochSnapshot {
+        lease_epoch: LeaseEpoch::initial(),
+        policy_epoch: PolicyEpoch::initial(),
+        capability_epoch: CapabilityEpoch::initial(),
+    };
+    let confined_broker = Arc::new(
+        ConfinedRootCasWriter::open_single(
+            root_handle.clone(),
+            &ConfinedCasRootConfig::writable(workspace.path()),
+        )
+        .unwrap()
+        .with_expected_epochs(epochs),
+    );
+
+    // Inject a concurrent disk mutation right inside the commit gap (after review finishes,
+    // immediately before the broker's atomic CAS critical section executes).
+    let concurrent_disk_edit = "CONCURRENT EDIT WRITTEN IN THE COMMIT GAP";
+    let spec_disk_clone = spec_disk.clone();
+    let gap_wrapper = Arc::new(GapMutatingCasWrapper {
+        inner: Arc::clone(&confined_broker),
+        on_before_commit: Mutex::new(Some(Box::new(move || {
+            std::fs::write(&spec_disk_clone, concurrent_disk_edit).unwrap();
+        }))),
+    });
+    let raced_wf = CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove))
+        .with_cas_writer(gap_wrapper);
+    let raced_err = raced_wf
+        .run(
+            &CompressRequest {
+                root_handle: root_handle.clone(),
+                source_path: source_path.clone(),
+                output_path: Some(source_path.clone()),
+                overwrite: true,
+            },
+            &make_invocation(
+                "compress",
+                json!({}),
+                vec![fs_read_grant(), fs_write_grant()],
+            ),
+            &make_ctx(
+                Arc::clone(&confined_broker) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await;
+    assert!(matches!(
+        raced_err,
+        Err(InsightError::Sdk(SdkError::FenceConflict(_)))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&spec_disk).unwrap(),
+        concurrent_disk_edit
+    );
+
+    // 3. Out-of-place `overwrite: true` detects concurrent creation of a previously absent
+    //    destination (`MustNotExist`) and concurrent edits to an existing destination
+    //    (`MustMatchDigest`) without clobbering either.
+    let out_disk = workspace.path().join("docs/out.md");
+    let out_disk_create = out_disk.clone();
+    let create_race_wrapper = Arc::new(GapMutatingCasWrapper {
+        inner: Arc::clone(&confined_broker),
+        on_before_commit: Mutex::new(Some(Box::new(move || {
+            std::fs::write(&out_disk_create, "CONCURRENTLY CREATED DESTINATION").unwrap();
+        }))),
+    });
+    let create_race_wf = CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove))
+        .with_cas_writer(create_race_wrapper);
+    let create_race_err = create_race_wf
+        .run(
+            &CompressRequest {
+                root_handle: root_handle.clone(),
+                source_path: source_path.clone(),
+                output_path: Some(dest_path.clone()),
+                overwrite: true,
+            },
+            &make_invocation(
+                "compress",
+                json!({}),
+                vec![fs_read_grant(), fs_write_grant()],
+            ),
+            &make_ctx(
+                Arc::clone(&confined_broker) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await;
+    assert!(matches!(
+        create_race_err,
+        Err(InsightError::Sdk(SdkError::FenceConflict(_)))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&out_disk).unwrap(),
+        "CONCURRENTLY CREATED DESTINATION"
+    );
+
+    // Now `docs/out.md` exists; concurrent modification during review triggers MustMatchDigest conflict.
+    let out_disk_modify = out_disk.clone();
+    let dest_race_wrapper = Arc::new(GapMutatingCasWrapper {
+        inner: Arc::clone(&confined_broker),
+        on_before_commit: Mutex::new(Some(Box::new(move || {
+            std::fs::write(&out_disk_modify, "CONCURRENT DESTINATION OVERWRITE").unwrap();
+        }))),
+    });
+    let dest_race_wf = CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove))
+        .with_cas_writer(dest_race_wrapper);
+    let dest_race_err = dest_race_wf
+        .run(
+            &CompressRequest {
+                root_handle: root_handle.clone(),
+                source_path: source_path.clone(),
+                output_path: Some(dest_path.clone()),
+                overwrite: true,
+            },
+            &make_invocation(
+                "compress",
+                json!({}),
+                vec![fs_read_grant(), fs_write_grant()],
+            ),
+            &make_ctx(
+                Arc::clone(&confined_broker) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await;
+    assert!(matches!(
+        dest_race_err,
+        Err(InsightError::Sdk(SdkError::FenceConflict(_)))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(&out_disk).unwrap(),
+        "CONCURRENT DESTINATION OVERWRITE"
+    );
+
+    // 4. Clean uncontested in-place CAS write succeeds verbatim via ConfinedRootCasWriter.
+    let clean_wf = CompressWorkflow::new(CompressConfig::default(), Arc::new(AlwaysApprove))
+        .with_cas_writer(Arc::clone(&confined_broker) as Arc<dyn BrokeredCasWritePort>);
+    let clean_out = clean_wf
+        .run(
+            &CompressRequest {
+                root_handle: root_handle.clone(),
+                source_path: source_path.clone(),
+                output_path: Some(source_path.clone()),
+                overwrite: true,
+            },
+            &make_invocation(
+                "compress",
+                json!({}),
+                vec![fs_read_grant(), fs_write_grant()],
+            ),
+            &make_ctx(
+                Arc::clone(&confined_broker) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clean_out.status, CompressStatus::Approved);
+    assert_eq!(std::fs::read_to_string(&spec_disk).unwrap(), "short");
+
+    // 5. Concurrent atomic CAS writes against the same source digest serialize cleanly: EXACTLY
+    //    ONE wins and the loser fails with FenceConflict without clobbering the winner.
+    let cas_req_a = BrokeredCasWriteRequest {
+        root_handle: root_handle.clone(),
+        relative_path: source_path.clone(),
+        content: b"winner-alpha".to_vec(),
+        create_parents: false,
+        overwrite: true,
+        precondition: ContentCasPrecondition {
+            source: SourceCasPrecondition {
+                source_path: source_path.clone(),
+                expected_sha256: sha256_hex(b"short"),
+                expected_bytes: u64::try_from("short".len()).unwrap(),
+            },
+            destination: DestinationCasPrecondition::SameAsSource,
+        },
+        lease_epoch: LeaseEpoch::initial(),
+        policy_epoch: PolicyEpoch::initial(),
+        capability_epoch: CapabilityEpoch::initial(),
+    };
+    let cas_req_b = BrokeredCasWriteRequest {
+        content: b"winner-beta".to_vec(),
+        ..cas_req_a.clone()
+    };
+    let (res_a, res_b) = tokio::join!(
+        confined_broker.fs_write_cas(cas_req_a),
+        confined_broker.fs_write_cas(cas_req_b),
+    );
+    let (winner_content, loser_err) = match (res_a, res_b) {
+        (Ok(_), Err(err)) => ("winner-alpha", err),
+        (Err(err), Ok(_)) => ("winner-beta", err),
+        (first, second) => panic!(
+            "expected exactly one winner and one FenceConflict loser, got ({first:?}, {second:?})"
+        ),
+    };
+    assert!(matches!(loser_err, SdkError::FenceConflict(_)));
+    assert_eq!(std::fs::read_to_string(&spec_disk).unwrap(), winner_content);
+
+    // 6. Advancing fencing epochs invalidates stale CAS writes atomically inside the broker.
+    confined_broker.update_expected_epochs(EpochSnapshot {
+        lease_epoch: LeaseEpoch::new(9),
+        policy_epoch: PolicyEpoch::initial(),
+        capability_epoch: CapabilityEpoch::initial(),
+    });
+    let stale_err = confined_broker
+        .fs_write_cas(BrokeredCasWriteRequest {
+            root_handle: root_handle.clone(),
+            relative_path: source_path.clone(),
+            content: b"stale write".to_vec(),
+            create_parents: false,
+            overwrite: true,
+            precondition: ContentCasPrecondition {
+                source: SourceCasPrecondition {
+                    source_path: source_path.clone(),
+                    expected_sha256: sha256_hex(winner_content.as_bytes()),
+                    expected_bytes: u64::try_from(winner_content.len()).unwrap(),
+                },
+                destination: DestinationCasPrecondition::SameAsSource,
+            },
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        })
+        .await;
+    assert!(matches!(stale_err, Err(SdkError::StaleEpoch(_))));
+    assert_eq!(std::fs::read_to_string(&spec_disk).unwrap(), winner_content);
+
+    // 7. ConfinedRootCasWriter refuses symlinks at destination fail-closed without following them.
+    #[cfg(unix)]
+    {
+        confined_broker.update_expected_epochs(epochs);
+        let outside = tempfile::tempdir().unwrap();
+        let outside_target = outside.path().join("outside.txt");
+        std::fs::write(&outside_target, "DO NOT OVERWRITE").unwrap();
+        let link_disk = workspace.path().join("docs/escape.md");
+        std::os::unix::fs::symlink(&outside_target, &link_disk).unwrap();
+
+        let symlink_dest = RelativeResourcePath::parse("docs/escape.md").unwrap();
+        let symlink_err = confined_broker
+            .fs_write_cas(BrokeredCasWriteRequest {
+                root_handle,
+                relative_path: symlink_dest,
+                content: b"hijacked".to_vec(),
+                create_parents: false,
+                overwrite: true,
+                precondition: ContentCasPrecondition {
+                    source: SourceCasPrecondition {
+                        source_path,
+                        expected_sha256: sha256_hex(winner_content.as_bytes()),
+                        expected_bytes: u64::try_from(winner_content.len()).unwrap(),
+                    },
+                    destination: DestinationCasPrecondition::MustNotExist,
+                },
+                lease_epoch: LeaseEpoch::initial(),
+                policy_epoch: PolicyEpoch::initial(),
+                capability_epoch: CapabilityEpoch::initial(),
+            })
+            .await;
+        assert!(matches!(symlink_err, Err(SdkError::CapabilityDenied(_))));
+        assert_eq!(
+            std::fs::read_to_string(&outside_target).unwrap(),
+            "DO NOT OVERWRITE"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root_handle, source_path);
+    }
+}
+
+#[tokio::test]
+async fn verify_plan_and_bench_structured_details_omit_raw_argv_and_recursively_sanitize_strings_and_keys()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let secret_arg = "Authorization: Bearer super_secret_verify_arg_999999";
+    let secret_key = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+    let brokered_handle = ResourceHandleId::new("checker-custom").unwrap();
+
+    let mut allowlist = ProgramAllowlist::default();
+    allowlist
+        .allow_direct_executable(brokered_handle.clone(), "cargo", None)
+        .unwrap();
+    allowlist
+        .allow_direct_executable(
+            ResourceHandleId::new(BENCH_PROGRAM_HANDLE).unwrap(),
+            "tool-fast",
+            None,
+        )
+        .unwrap();
+    allowlist
+        .allow_direct_executable(
+            ResourceHandleId::new(BENCH_PROGRAM_HANDLE).unwrap(),
+            "tool-slow",
+            None,
+        )
+        .unwrap();
+
+    let exec = QueueExec::with_responses(vec![
+        ConfinedCommandResult {
+            exit_code: Some(0),
+            stdout: "fast-out".to_owned(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 3,
+        },
+        ConfinedCommandResult {
+            exit_code: Some(0),
+            stdout: "slow-out-diff".to_owned(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 9,
+        },
+    ]);
+
+    let pack = InsightPack::new(
+        InsightPackConfig::new(temp.path())
+            .with_executor(Arc::clone(&exec) as Arc<dyn ConfinedExecPort>)
+            .with_program_allowlist(allowlist)
+            .with_brokered_check(BrokeredCheckSpec {
+                program_handle: brokered_handle.clone(),
+                program: "cargo".to_owned(),
+                args: vec![
+                    "--flag".to_owned(),
+                    format!("\x1b[31m{secret_arg}\x1b[0m"),
+                    format!("\u{202E}{secret_key}"),
+                ],
+                parser: ParserKind::Generic,
+            }),
+    );
+
+    let fs = AdversarialHostFs::from_files(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        ),
+        ("src/lib.rs", "pub fn ok() {}\n"),
+    ]);
+
+    // 1. Verify plan mode omits raw argv from structured details and emits zero secrets/escapes.
+    let plan_out = pack
+        .verify()
+        .execute(
+            make_invocation(
+                "verify",
+                json!({
+                    "plan": true,
+                    "commands": [[
+                        "cargo",
+                        "--flag",
+                        format!("\x1b[31m{secret_arg}\x1b[0m"),
+                        format!("\u{202E}{secret_key}")
+                    ]]
+                }),
+                vec![fs_read_grant(), spawn_grant("checker-custom")],
+            ),
+            make_ctx(
+                Arc::clone(&fs) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let checks_arr = plan_out.details_json["checks"].as_array().unwrap();
+    assert_eq!(checks_arr.len(), 1);
+    assert!(
+        checks_arr[0].get("args").is_none(),
+        "verify plan details_json must omit raw args/argv: {}",
+        plan_out.details_json
+    );
+    assert_eq!(checks_arr[0]["program"], "cargo");
+    assert_eq!(checks_arr[0]["arg_count"], 3);
+
+    let plan_json_text = serde_json::to_string(&plan_out.details_json).unwrap();
+    for forbidden in [
+        "super_secret_verify_arg_999999",
+        secret_key,
+        "\\u001b",
+        "\x1b",
+        "\u{202E}",
+        "\\u202e",
+    ] {
+        assert!(
+            !plan_json_text.contains(forbidden),
+            "forbidden token `{forbidden}` leaked into verify plan details_json: {plan_json_text}"
+        );
+    }
+
+    // 2. Bench compare mode sanitizes adversarial variant names in BOTH JSON keys and mismatch
+    //    messages, stripping ANSI/bidi controls and redacting secrets.
+    let bench_out = pack
+        .bench()
+        .execute(
+            make_invocation(
+                "bench",
+                json!({
+                    "mode": "compare",
+                    "samples": 1,
+                    "warmups": 0,
+                    "variants": [
+                        {
+                            "name": "\x1b[31mBearer super_secret_bench_999\x1b[0m",
+                            "argv": ["tool-fast"]
+                        },
+                        {
+                            "name": "\u{202E}api_key=bench_secret_123456",
+                            "argv": ["tool-slow"]
+                        }
+                    ]
+                }),
+                vec![spawn_grant(BENCH_PROGRAM_HANDLE)],
+            ),
+            make_ctx(
+                Arc::clone(&fs) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert!(bench_out.is_error);
+    let bench_json_text = serde_json::to_string(&bench_out.details_json).unwrap();
+    for forbidden in [
+        "super_secret_bench_999",
+        "bench_secret_123456",
+        "\\u001b",
+        "\x1b",
+        "\u{202E}",
+        "\\u202e",
+    ] {
+        assert!(
+            !bench_json_text.contains(forbidden),
+            "forbidden token `{forbidden}` leaked into bench details_json: {bench_json_text}"
+        );
+    }
+    let variants_obj = bench_out.details_json["variants"].as_object().unwrap();
+    assert_eq!(variants_obj.len(), 2);
+    assert!(
+        variants_obj.keys().all(|key| key.contains(REDACTED_MARKER)),
+        "expected redacted sanitized variant keys, got {:?}",
+        variants_obj.keys().collect::<Vec<_>>()
+    );
+    let mismatches = bench_out.details_json["mismatches"].as_array().unwrap();
+    assert_eq!(mismatches.len(), 1);
+    assert!(
+        mismatches[0].as_str().unwrap().contains(REDACTED_MARKER),
+        "mismatch message must contain sanitized variant name: {:?}",
+        mismatches[0]
+    );
+
+    // 3. Variant names that become empty or collide after sanitization are rejected cleanly.
+    let collision_err = pack
+        .bench()
+        .execute(
+            make_invocation(
+                "bench",
+                json!({
+                    "variants": [
+                        { "name": "\x1b[31mfast\x1b[0m", "argv": ["tool-fast"] },
+                        { "name": "fast", "argv": ["tool-slow"] }
+                    ]
+                }),
+                vec![spawn_grant(BENCH_PROGRAM_HANDLE)],
+            ),
+            make_ctx(
+                Arc::clone(&fs) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await;
+    assert!(matches!(collision_err, Err(SdkError::InvalidArgument(_))));
+
+    let empty_after_strip = pack
+        .bench()
+        .execute(
+            make_invocation(
+                "bench",
+                json!({
+                    "variants": [
+                        { "name": "\x1b[31m\x1b[0m", "argv": ["tool-fast"] },
+                        { "name": "slow", "argv": ["tool-slow"] }
+                    ]
+                }),
+                vec![spawn_grant(BENCH_PROGRAM_HANDLE)],
+            ),
+            make_ctx(
+                Arc::clone(&fs) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await;
+    assert!(matches!(
+        empty_after_strip,
+        Err(SdkError::InvalidArgument(_))
+    ));
+
+    // 4. Recursive JSON sanitizer scrubs nested keys and values without dropping colliding keys.
+    let nested = sanitize_json_value(json!({
+        "\x1b[31mBearer tok_key_12345678\x1b[0m": ["\u{202E}password=nested_secret_999", 42, true, null],
+        "Bearer tok_key_87654321": { "inner": "https://user:pass999@example.com/path" }
+    }));
+    let nested_str = serde_json::to_string(&nested).unwrap();
+    for forbidden in [
+        "tok_key_12345678",
+        "tok_key_87654321",
+        "nested_secret_999",
+        "pass999",
+        "\\u001b",
+        "\u{202E}",
+    ] {
+        assert!(
+            !nested_str.contains(forbidden),
+            "sanitize_json_value leaked `{forbidden}`: {nested_str}"
+        );
+    }
+    assert_eq!(nested.as_object().unwrap().len(), 2);
 }

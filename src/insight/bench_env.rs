@@ -27,7 +27,10 @@ use crate::{
     confined_exec::{
         ConfinedCommandRequest, ConfinedExecPort, ProgramAllowlist, validate_direct_executable,
     },
-    error::{bounded_u64_to_f64, bounded_usize_to_f64, sanitize_output_text, truncate_utf8_bytes},
+    error::{
+        bounded_u64_to_f64, bounded_usize_to_f64, sanitize_json_value, sanitize_output_text,
+        truncate_utf8_bytes,
+    },
     limits::{InsightLimits, MAX_BENCH_ARGV_BYTES, MAX_BENCH_LAUNCHES},
 };
 
@@ -164,23 +167,26 @@ impl Tool for BenchTool {
         }
 
         let mut unique_names = BTreeSet::new();
+        let mut safe_names = Vec::with_capacity(input.variants.len());
         let mut variant_handles = Vec::with_capacity(input.variants.len());
         for variant in &input.variants {
-            if variant.name.trim().is_empty() || variant.name.len() > 48 {
+            let safe_name = sanitize_output_text(&variant.name);
+            if variant.name.trim().is_empty()
+                || variant.name.len() > 48
+                || safe_name.trim().is_empty()
+            {
                 return Err(SdkError::InvalidArgument(
-                    "variant name must be 1..=48 characters".to_owned(),
+                    "variant name must be 1..=48 printable characters".to_owned(),
                 ));
             }
-            if !unique_names.insert(variant.name.clone()) {
+            if !unique_names.insert(safe_name.clone()) {
                 return Err(SdkError::InvalidArgument(format!(
-                    "duplicate variant name `{}`",
-                    variant.name
+                    "duplicate variant name `{safe_name}`"
                 )));
             }
             let Some((program, args)) = variant.argv.split_first() else {
                 return Err(SdkError::InvalidArgument(format!(
-                    "variant `{}` must provide a non-empty argv",
-                    variant.name
+                    "variant `{safe_name}` must provide a non-empty argv"
                 )));
             };
             if program.contains("{input}") || program.contains("{seed}") {
@@ -198,6 +204,7 @@ impl Tool for BenchTool {
                 &self.allowlist,
                 false,
             )?;
+            safe_names.push(safe_name);
             variant_handles.push(authorized);
         }
 
@@ -292,9 +299,12 @@ impl Tool for BenchTool {
                     if !outcome.succeeded() {
                         failed = true;
                     }
+                    let Some(safe_name) = safe_names.get(variant_idx) else {
+                        continue;
+                    };
                     if !is_warmup {
                         timings
-                            .entry(variant.name.clone())
+                            .entry(safe_name.clone())
                             .or_default()
                             .push(outcome.duration_ms);
                         if compare_mode {
@@ -304,8 +314,7 @@ impl Tool for BenchTool {
                                 Some(expected) if expected != &tuple => {
                                     failed = true;
                                     compare_mismatches.push(format!(
-                                        "input[{case_idx}] variant `{}` differed from baseline",
-                                        variant.name
+                                        "input[{case_idx}] variant `{safe_name}` differed from baseline"
                                     ));
                                 }
                                 Some(_) => {}
@@ -316,11 +325,7 @@ impl Tool for BenchTool {
             }
         }
 
-        let variant_names: Vec<&str> = input
-            .variants
-            .iter()
-            .map(|item| item.name.as_str())
-            .collect();
+        let variant_names: Vec<&str> = safe_names.iter().map(String::as_str).collect();
         let mut lines = vec![format!(
             "{}: {} | {} input(s) x {} sample(s) + {} warmup(s) | seed {seed}",
             if compare_mode { "compare" } else { "bench" },
@@ -331,8 +336,8 @@ impl Tool for BenchTool {
         )];
 
         let mut summary_map = BTreeMap::new();
-        for variant in &input.variants {
-            let mut series = timings.remove(&variant.name).unwrap_or_default();
+        for safe_name in &safe_names {
+            let mut series = timings.remove(safe_name).unwrap_or_default();
             series.sort_unstable();
             let min_ms = series.first().copied().unwrap_or(0);
             let max_ms = series.last().copied().unwrap_or(0);
@@ -346,12 +351,11 @@ impl Tool for BenchTool {
                 bounded_u64_to_f64(total_ms) / bounded_usize_to_f64(series.len())
             };
             lines.push(format!(
-                "  {}: min={min_ms}ms median={median_ms}ms mean={mean_ms:.1}ms max={max_ms}ms (n={})",
-                variant.name,
+                "  {safe_name}: min={min_ms}ms median={median_ms}ms mean={mean_ms:.1}ms max={max_ms}ms (n={})",
                 series.len()
             ));
             summary_map.insert(
-                variant.name.clone(),
+                safe_name.clone(),
                 json!({
                     "min_ms": min_ms,
                     "median_ms": median_ms,
@@ -374,13 +378,13 @@ impl Tool for BenchTool {
         let capped = truncate_utf8_bytes(&rendered, self.limits.max_output_bytes).to_owned();
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: capped }],
-            details_json: json!({
+            details_json: sanitize_json_value(json!({
                 "mode": if compare_mode { "compare" } else { "bench" },
                 "seed": seed,
                 "launches": launches,
                 "variants": summary_map,
                 "mismatches": compare_mismatches,
-            }),
+            })),
             is_error: failed,
             artifacts: Vec::new(),
         })
@@ -587,12 +591,12 @@ impl Tool for EnvironmentTool {
         let capped = truncate_utf8_bytes(&rendered, self.limits.max_output_bytes).to_owned();
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: capped }],
-            details_json: json!({
+            details_json: sanitize_json_value(json!({
                 "toolchain": input.toolchain.as_str(),
                 "handle": env_handle,
                 "tools": discovered,
                 "missing": missing,
-            }),
+            })),
             is_error,
             artifacts: Vec::new(),
         })

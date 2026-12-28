@@ -291,6 +291,35 @@ pub fn sanitize_output_text(input: &str) -> String {
     scrub_secrets(&oms_sdk::sanitize_terminal_text(input))
 }
 
+/// Recursively sanitize every string value and object key inside a JSON value (`CS-55`),
+/// stripping terminal escapes/OSC/bidi controls and redacting secrets before emitting
+/// structured `details_json` payloads.
+pub fn sanitize_json_value(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => serde_json::Value::String(sanitize_output_text(&text)),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(sanitize_json_value).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut sanitized = serde_json::Map::with_capacity(map.len());
+            for (raw_key, raw_val) in map {
+                let base_key = sanitize_output_text(&raw_key);
+                let mut final_key = base_key.clone();
+                let mut suffix = 2usize;
+                while sanitized.contains_key(&final_key) {
+                    final_key = format!("{base_key}#{suffix}");
+                    suffix = suffix.saturating_add(1);
+                }
+                sanitized.insert(final_key, sanitize_json_value(raw_val));
+            }
+            serde_json::Value::Object(sanitized)
+        }
+        other @ (serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)) => other,
+    }
+}
+
 /// Truncate `text` cleanly at a UTF-8 character boundary so the returned slice has length
 /// `<= max_bytes`.
 pub fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {

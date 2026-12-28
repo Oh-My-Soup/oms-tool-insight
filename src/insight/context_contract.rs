@@ -19,7 +19,7 @@ use crate::{
     caps::{
         fs_read_capability, require_non_empty_grants, resolve_root_handle, workspace_read_footprint,
     },
-    error::{sanitize_output_text, truncate_utf8_bytes},
+    error::{sanitize_json_value, sanitize_output_text, truncate_utf8_bytes},
     insight::graph::{SymbolDeclaration, extract_line_range, scan_declarations},
     limits::InsightLimits,
     workspace_fs::BrokeredWorkspaceReader,
@@ -337,14 +337,14 @@ impl Tool for ContextDeltaTool {
         let capped = truncate_utf8_bytes(&rendered, self.limits.max_output_bytes).to_owned();
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text: capped }],
-            details_json: json!({
+            details_json: sanitize_json_value(json!({
                 "path": rel_path.as_str(),
                 "tag": tag,
                 "shown_lines": shown.len(),
                 "changed_lines": changed.len(),
                 "deleted_lines": deleted_count,
                 "notices": notices,
-            }),
+            })),
             is_error: false,
             artifacts: Vec::new(),
         })
@@ -454,11 +454,11 @@ impl Tool for ContractTool {
                     content_blocks: vec![ContentBlock::Text {
                         text: sanitize_output_text(&lines.join("\n")),
                     }],
-                    details_json: json!({
+                    details_json: sanitize_json_value(json!({
                         "path": contract_path.as_str(),
                         "revision": revision,
                         "stale": true,
-                    }),
+                    })),
                     is_error: true,
                     artifacts: Vec::new(),
                 });
@@ -571,13 +571,13 @@ impl Tool for ContractTool {
         let is_error = !failures.is_empty() || !gaps.is_empty() || is_truncated;
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text { text }],
-            details_json: json!({
+            details_json: sanitize_json_value(json!({
                 "path": contract_path.as_str(),
                 "revision": revision,
                 "exports_checked": selected.len(),
                 "failures": failures,
                 "gaps": gaps,
-            }),
+            })),
             is_error,
             artifacts: Vec::new(),
         })

@@ -19,7 +19,7 @@ use crate::{
     caps::CHECKER_PROGRAM_HANDLE,
     cleanse::parser::{CleanseDiagnostic, DiagnosticParseInput, DiagnosticParser, ParserKind},
     confined_exec::{ConfinedCommandRequest, ConfinedExecPort, ProgramAllowlist},
-    error::InsightError,
+    error::{InsightError, sanitize_output_text},
     limits::InsightLimits,
     workspace_fs::ConfinedRootReader,
 };
@@ -126,12 +126,35 @@ impl CleanseCheckResult {
 /// Checker discovered in the project but skipped because its executable was unavailable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedCheck {
+    /// Stable checker identifier (e.g. `"python-ruff"`, `"go-vet"`).
+    #[serde(default)]
+    pub id: String,
     /// Display label.
     pub label: String,
     /// Target language.
     pub language: String,
     /// Reason the checker was skipped.
     pub reason: String,
+}
+
+impl SkippedCheck {
+    /// Canonical identifier used for required-checker coverage and incompleteness reporting.
+    pub fn effective_id(&self) -> &str {
+        if self.id.is_empty() {
+            self.label.as_str()
+        } else {
+            self.id.as_str()
+        }
+    }
+
+    /// Sanitized report-level incompleteness reason describing this skipped required checker.
+    pub fn incomplete_reason(&self) -> String {
+        sanitize_output_text(&format!(
+            "{}: required checker skipped ({})",
+            self.effective_id(),
+            self.reason
+        ))
+    }
 }
 
 /// Aggregate diagnostics across all executed project checkers.
@@ -154,12 +177,46 @@ impl CleanseDiagnosticReport {
         self.checks.iter().any(CleanseCheckResult::cancelled)
     }
 
-    /// Return `true` iff at least one required checker executed, every checker exited cleanly
-    /// with status `0` without timeout/cancellation/truncation/parser incompleteness, no
-    /// report-level incompleteness reasons exist, and zero diagnostics remain.
+    /// Ensure every skipped required checker is explicitly reflected in [`Self::incomplete_reasons`].
+    pub fn ensure_skipped_reasons_recorded(&mut self) {
+        for skip in &self.skipped {
+            let reason = skip.incomplete_reason();
+            if !self.incomplete_reasons.contains(&reason) {
+                self.incomplete_reasons.push(reason);
+            }
+        }
+    }
+
+    /// Return `true` when one or more required checkers were skipped while every executed checker
+    /// (if any) exited cleanly with zero remaining diagnostics and no other incompleteness reasons.
+    pub fn is_unsupported_due_to_skips(&self) -> bool {
+        if self.skipped.is_empty()
+            || !self.diagnostics.is_empty()
+            || !self
+                .checks
+                .iter()
+                .all(CleanseCheckResult::is_complete_clean_exit)
+        {
+            return false;
+        }
+        let skip_reasons: BTreeSet<String> = self
+            .skipped
+            .iter()
+            .map(SkippedCheck::incomplete_reason)
+            .collect();
+        self.incomplete_reasons
+            .iter()
+            .all(|reason| skip_reasons.contains(reason))
+    }
+
+    /// Return `true` iff at least one required checker executed, zero required checkers were
+    /// skipped, every checker exited cleanly with status `0` without timeout/cancellation/
+    /// truncation/parser incompleteness, no report-level incompleteness reasons exist, and zero
+    /// diagnostics remain.
     pub fn is_verified_clean(&self) -> bool {
         !self.checks.is_empty()
             && self.diagnostics.is_empty()
+            && self.skipped.is_empty()
             && self.incomplete_reasons.is_empty()
             && self
                 .checks
@@ -372,6 +429,7 @@ impl CheckerDiscovery {
         if !options.only_ids.is_empty() {
             let allowed: BTreeSet<&str> = options.only_ids.iter().map(String::as_str).collect();
             plans.retain(|plan| allowed.contains(plan.id.as_str()));
+            skipped.retain(|skip| allowed.contains(skip.id.as_str()));
         }
 
         Ok((plans, skipped))
@@ -458,9 +516,11 @@ impl CheckerDiscovery {
                         None => reasons.push("terminated by signal".to_owned()),
                     }
                 }
-                let incomplete_reason = (!reasons.is_empty()).then(|| reasons.join("; "));
+                let incomplete_reason =
+                    (!reasons.is_empty()).then(|| sanitize_output_text(&reasons.join("; ")));
                 if let Some(ref detail) = incomplete_reason {
-                    incomplete_reasons.push(format!("{}: {detail}", plan.id));
+                    incomplete_reasons
+                        .push(sanitize_output_text(&format!("{}: {detail}", plan.id)));
                 }
 
                 let execution_state = if outcome.cancelled {
@@ -471,7 +531,8 @@ impl CheckerDiscovery {
                     CheckerExecutionState::Exited
                 };
                 all_diagnostics.extend(parse_outcome.diagnostics.iter().cloned());
-                let command = format!("{} {}", plan.executable, plan.args.join(" "));
+                let command =
+                    sanitize_output_text(&format!("{} {}", plan.executable, plan.args.join(" ")));
                 let was_cancelled = outcome.cancelled;
                 checks.push(CleanseCheckResult {
                     id: plan.id.clone(),
@@ -497,12 +558,14 @@ impl CheckerDiscovery {
         if cap_hit {
             incomplete_reasons.push("aggregated diagnostics exceeded hard cap".to_owned());
         }
-        Ok(CleanseDiagnosticReport {
+        let mut report = CleanseDiagnosticReport {
             checks,
             diagnostics,
             skipped,
             incomplete_reasons,
-        })
+        };
+        report.ensure_skipped_reasons_recorded();
+        Ok(report)
     }
 
     fn try_add_plan(
@@ -534,6 +597,7 @@ impl CheckerDiscovery {
             }
             Err(_) => {
                 skipped.push(SkippedCheck {
+                    id: spec.id.to_owned(),
                     label: spec.label.to_owned(),
                     language: spec.language.to_owned(),
                     reason: format!("executable `{}` not found outside workspace", spec.binary),
