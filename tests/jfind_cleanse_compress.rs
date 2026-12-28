@@ -24,10 +24,11 @@ use oms_tool_insight::{
     ConfinedCommandRequest, ConfinedCommandResult, ConfinedExecPort, DEFAULT_ROOT_HANDLE,
     HARD_MAX_CLEANSE_WORKERS, InsightError, InsightLimits, REDACTED_MARKER,
     cleanse::{
-        CheckerDiscovery, CheckerPlan, CleanseAssignment, CleanseConfig, CleanseDiagnostic,
-        CleanseDiagnosticReport, CleanseOrchestrator, CleanseRunStatus, CleanseSeverity,
-        DiagnosticParseInput, DiagnosticParser, DiscoveryOptions, DisjointFilePartitioner,
-        ParserKind, RepairWorkerOutcome, RepairWorkerPort, StreamDiagnosticParser,
+        CheckerDiscovery, CheckerExecutionState, CheckerPlan, CleanseAssignment,
+        CleanseCheckResult, CleanseConfig, CleanseDiagnostic, CleanseDiagnosticReport,
+        CleanseOrchestrator, CleanseRunStatus, CleanseSeverity, DiagnosticParseInput,
+        DiagnosticParser, DiscoveryOptions, DisjointFilePartitioner, ParserKind,
+        RepairWorkerOutcome, RepairWorkerPort, StreamDiagnosticParser,
     },
     compress::{
         CompressConfig, CompressProtocolLedger, CompressRequest, CompressStatus, CompressWorkflow,
@@ -738,11 +739,30 @@ async fn cleanse_orchestrator_enforces_worker_cap_disjoint_files_and_verifies_cl
             },
         ],
         skipped: Vec::new(),
+        incomplete_reasons: Vec::new(),
     };
 
     let result = orchestrator
         .run_from_report(initial, CancelSignal::never(), || async {
-            Ok(CleanseDiagnosticReport::default())
+            Ok(CleanseDiagnosticReport {
+                checks: vec![CleanseCheckResult {
+                    id: "rust-clippy".to_owned(),
+                    label: "Cargo Clippy".to_owned(),
+                    language: "Rust".to_owned(),
+                    cwd: ".".to_owned(),
+                    command: "cargo clippy --all-targets --message-format=json".to_owned(),
+                    exit_code: Some(0),
+                    execution_state: CheckerExecutionState::Exited,
+                    truncated: false,
+                    parse_incomplete: false,
+                    incomplete_reason: None,
+                    diagnostics: Vec::new(),
+                    duration_ms: 5,
+                }],
+                diagnostics: Vec::new(),
+                skipped: Vec::new(),
+                incomplete_reasons: Vec::new(),
+            })
         })
         .await
         .unwrap();
@@ -979,7 +999,7 @@ async fn compress_workflow_writes_only_approved_draft_via_host_cap_proxy_and_blo
     assert_eq!(fs.write_count(), 1);
     assert_eq!(
         fs.read_back("docs/prompt.compact.md").as_deref(),
-        Some("Check capability grants before every operation.\n")
+        Some("Check capability grants before every operation.")
     );
 }
 

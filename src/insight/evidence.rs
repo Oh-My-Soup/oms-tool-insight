@@ -46,16 +46,44 @@ pub(super) fn session_scoped_evidence_key(
     Ok(format!("{base}:{trimmed}"))
 }
 
+/// Provenance and coverage class of a recorded verification run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationEvidenceKind {
+    /// Discovered workspace verification plan whose coverage is derived from executed checkers.
+    #[default]
+    DiscoveredPlan,
+    /// Strict completeness gate over discovered workspace checkers.
+    GatePlan,
+    /// Explicitly brokered command-only run; never attests arbitrary file coverage and is never
+    /// eligible for reusable passing evidence.
+    CommandOnly,
+}
+
+impl VerificationEvidenceKind {
+    /// Canonical lowercase representation hashed into record checksums.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DiscoveredPlan => "discovered_plan",
+            Self::GatePlan => "gate_plan",
+            Self::CommandOnly => "command_only",
+        }
+    }
+}
+
 /// One verified run recorded in [`EvidenceLedger`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationEvidence {
     /// Scope key isolating records per workspace/session.
     pub scope: String,
-    /// Workspace source-graph SHA-256 revision at check start.
+    /// Workspace verification-input SHA-256 revision at check start.
     pub revision: String,
     /// Deterministic SHA-256 hash of selected check commands and inputs.
     pub selection_hash: String,
-    /// Validated workspace-relative paths covered by the run.
+    /// Provenance class distinguishing discovered/gate plans from command-only runs.
+    #[serde(default)]
+    pub evidence_kind: VerificationEvidenceKind,
+    /// Validated workspace-relative paths covered by the run (always empty for `CommandOnly`).
     pub paths: Vec<String>,
     /// Agent identifier that produced the verification run.
     pub agent: String,
@@ -81,6 +109,8 @@ impl VerificationEvidence {
         payload.push_str(&self.revision);
         payload.push('\0');
         payload.push_str(&self.selection_hash);
+        payload.push('\0');
+        payload.push_str(self.evidence_kind.as_str());
         payload.push('\0');
         payload.push_str(&self.agent);
         payload.push('\0');
@@ -149,6 +179,12 @@ impl VerificationEvidence {
                 observed: self.diagnostics.len(),
             });
         }
+        if self.evidence_kind == VerificationEvidenceKind::CommandOnly && !self.paths.is_empty() {
+            return Err(InsightError::invalid_argument(
+                "paths",
+                "command-only verification evidence cannot claim covered workspace paths",
+            ));
+        }
         if self.passed && !self.diagnostics.is_empty() {
             return Err(InsightError::invalid_argument(
                 "diagnostics",
@@ -170,10 +206,12 @@ impl VerificationEvidence {
 pub struct RecordVerificationInput {
     /// Scope key isolating records per workspace/session.
     pub scope: String,
-    /// Workspace source-graph SHA-256 revision.
+    /// Workspace verification-input SHA-256 revision.
     pub revision: String,
     /// Deterministic SHA-256 selection hash.
     pub selection_hash: String,
+    /// Provenance class distinguishing discovered/gate plans from command-only runs.
+    pub evidence_kind: VerificationEvidenceKind,
     /// Validated workspace-relative paths covered by the verification run.
     pub paths: Vec<String>,
     /// Agent identifier.
@@ -197,7 +235,8 @@ pub struct EvidenceLedger {
 struct LedgerState {
     latest_by_scope: BTreeMap<String, VerificationEvidence>,
     history: VecDeque<VerificationEvidence>,
-    local_checksums: BTreeMap<String, String>,
+    reusable_by_key: BTreeMap<(String, String, String), VerificationEvidence>,
+    reusable_checksums: BTreeMap<(String, String, String), String>,
 }
 
 impl EvidenceLedger {
@@ -229,6 +268,7 @@ impl EvidenceLedger {
             scope: input.scope,
             revision: input.revision,
             selection_hash: input.selection_hash,
+            evidence_kind: input.evidence_kind,
             paths: input.paths.into_iter().take(MAX_EVIDENCE_PATHS).collect(),
             agent: input.agent,
             recorded_at_unix_ms: input.recorded_at_unix_ms,
@@ -244,9 +284,28 @@ impl EvidenceLedger {
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .local_checksums
-            .insert(record.scope.clone(), record.checksum.clone());
+        let reuse_key = (
+            record.scope.clone(),
+            record.revision.clone(),
+            record.selection_hash.clone(),
+        );
+        if record.passed && record.evidence_kind != VerificationEvidenceKind::CommandOnly {
+            if guard.reusable_by_key.len() >= MAX_EVIDENCE_ENTRIES
+                && !guard.reusable_by_key.contains_key(&reuse_key)
+            {
+                if let Some(evicted_key) = guard.reusable_by_key.keys().next().cloned() {
+                    guard.reusable_by_key.remove(&evicted_key);
+                    guard.reusable_checksums.remove(&evicted_key);
+                }
+            }
+            guard
+                .reusable_checksums
+                .insert(reuse_key.clone(), record.checksum.clone());
+            guard.reusable_by_key.insert(reuse_key, record.clone());
+        } else {
+            guard.reusable_by_key.remove(&reuse_key);
+            guard.reusable_checksums.remove(&reuse_key);
+        }
         guard
             .latest_by_scope
             .insert(record.scope.clone(), record.clone());
@@ -287,8 +346,9 @@ impl EvidenceLedger {
         Some(record)
     }
 
-    /// Return `true` iff `record` matches a locally attested verification run for `revision` and
-    /// `selection_hash` (qualifying for explicit `reuse: true` when passed).
+    /// Return `Some(record)` iff a locally attested passing **discovered/gate** verification run
+    /// matches `scope`, `revision`, and `selection_hash`. Command-only and external records are
+    /// NEVER eligible for reuse.
     pub fn is_locally_reusable(
         &self,
         scope: &str,
@@ -299,10 +359,16 @@ impl EvidenceLedger {
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let record = guard.latest_by_scope.get(scope)?;
-        let expected_local = guard.local_checksums.get(scope)?;
+        let key = (
+            scope.to_owned(),
+            revision.to_owned(),
+            selection_hash.to_owned(),
+        );
+        let record = guard.reusable_by_key.get(&key)?;
+        let expected_local = guard.reusable_checksums.get(&key)?;
         if !record.local_origin
             || !record.passed
+            || record.evidence_kind == VerificationEvidenceKind::CommandOnly
             || record.revision != revision
             || record.selection_hash != selection_hash
             || &record.checksum != expected_local

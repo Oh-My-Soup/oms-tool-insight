@@ -7,16 +7,16 @@ mod parser;
 mod partitioner;
 
 pub use discovery::{
-    CheckerDiscovery, CheckerPlan, CleanseCheckResult, CleanseDiagnosticReport, DiscoveryOptions,
-    SkippedCheck,
+    CheckerDiscovery, CheckerExecutionState, CheckerPlan, CleanseCheckResult,
+    CleanseDiagnosticReport, DiscoveryOptions, SkippedCheck,
 };
 pub use orchestrator::{
     CleanseConfig, CleanseLoopResult, CleanseOrchestrator, CleanseRunStatus, RepairWorkerOutcome,
     RepairWorkerPort,
 };
 pub use parser::{
-    CleanseDiagnostic, CleanseSeverity, DiagnosticParseInput, DiagnosticParser, ParserKind,
-    StreamDiagnosticParser, diagnostic_key,
+    CleanseDiagnostic, CleanseSeverity, DiagnosticParseInput, DiagnosticParseOutcome,
+    DiagnosticParser, ParserKind, StreamDiagnosticParser, diagnostic_key,
 };
 pub use partitioner::{
     CleanseAssignment, DisjointFilePartitioner, FileIssueGroup, diagnostic_weight,

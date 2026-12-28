@@ -21,7 +21,7 @@ use crate::{
     },
     error::{sanitize_output_text, truncate_utf8_bytes},
     insight::{
-        evidence::{EvidenceLedger, session_scoped_evidence_key},
+        evidence::{EvidenceLedger, VerificationEvidenceKind, session_scoped_evidence_key},
         graph::{SourceGraph, SymbolKind, fit_budget_rows},
     },
     limits::InsightLimits,
@@ -437,7 +437,11 @@ impl Tool for ChangesTool {
         let snapshot = reader
             .load_snapshot(&RelativeResourcePath::root(), false, true)
             .await?;
+        let verification_inputs = reader
+            .load_verification_inputs(&RelativeResourcePath::root(), &snapshot)
+            .await?;
         let graph = SourceGraph::from_snapshot(&snapshot);
+        let verification_revision = verification_inputs.revision;
 
         let recorded = self
             .records
@@ -453,10 +457,9 @@ impl Tool for ChangesTool {
         let mut rows = vec![format!(
             "{scope}: {} changed file(s) tracked (revision {})",
             by_file.len(),
-            graph
-                .revision
+            verification_revision
                 .split_at_checked(12)
-                .map_or(graph.revision.as_str(), |(head, _)| head)
+                .map_or(verification_revision.as_str(), |(head, _)| head)
         )];
 
         let evidence_scope =
@@ -468,7 +471,7 @@ impl Tool for ChangesTool {
                     rows.push("Verification: missing; no prior run recorded.".to_owned());
                 }
                 Some(evidence) => {
-                    let stale = evidence.revision != graph.revision;
+                    let stale = evidence.revision != verification_revision;
                     let covered: BTreeSet<&str> =
                         evidence.paths.iter().map(String::as_str).collect();
                     let uncovered: Vec<&String> = by_file
@@ -477,6 +480,8 @@ impl Tool for ChangesTool {
                         .collect();
                     verification_status = if stale {
                         "stale".to_owned()
+                    } else if evidence.evidence_kind == VerificationEvidenceKind::CommandOnly {
+                        "command_only".to_owned()
                     } else if !uncovered.is_empty() {
                         "incomplete".to_owned()
                     } else if evidence.passed {
@@ -485,7 +490,8 @@ impl Tool for ChangesTool {
                         "current_failed".to_owned()
                     };
                     rows.push(format!(
-                        "Verification: {verification_status}; prior run {} by {} @{} ({} uncovered file(s))",
+                        "Verification: {verification_status} ({}); prior run {} by {} @{} ({} uncovered file(s))",
+                        evidence.evidence_kind.as_str(),
                         if evidence.passed { "passed" } else { "failed" },
                         evidence.agent,
                         evidence
@@ -575,7 +581,7 @@ impl Tool for ChangesTool {
                 "changed_files": by_file.len(),
                 "conflicts": conflict_count,
                 "verification_status": verification_status,
-                "revision": graph.revision,
+                "revision": verification_revision,
             }),
             is_error: false,
             artifacts: Vec::new(),

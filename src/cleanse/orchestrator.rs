@@ -169,6 +169,7 @@ impl CleanseOrchestrator {
                     checks: Vec::new(),
                     diagnostics: Vec::new(),
                     skipped,
+                    incomplete_reasons: Vec::new(),
                 },
                 outcomes: Vec::new(),
             });
@@ -177,7 +178,7 @@ impl CleanseOrchestrator {
     }
 
     /// Execute explicit checker `plans`, repair findings in parallel across disjoint files, and
-    /// run a verification pass.
+    /// run a verification pass requiring every required checker in `plans` to exit zero cleanly.
     pub async fn run_plans(
         &self,
         discovery: &CheckerDiscovery,
@@ -185,6 +186,28 @@ impl CleanseOrchestrator {
         skipped: Vec<crate::cleanse::discovery::SkippedCheck>,
         cancel: CancelSignal,
     ) -> Result<CleanseLoopResult, InsightError> {
+        if cancel.is_cancelled() {
+            return Ok(CleanseLoopResult {
+                status: CleanseRunStatus::Cancelled,
+                workers_dispatched: 0,
+                report: CleanseDiagnosticReport::default(),
+                outcomes: Vec::new(),
+            });
+        }
+        if plans.is_empty() {
+            return Ok(CleanseLoopResult {
+                status: CleanseRunStatus::Unsupported,
+                workers_dispatched: 0,
+                report: CleanseDiagnosticReport {
+                    checks: Vec::new(),
+                    diagnostics: Vec::new(),
+                    skipped,
+                    incomplete_reasons: Vec::new(),
+                },
+                outcomes: Vec::new(),
+            });
+        }
+        let required_ids: Vec<String> = plans.iter().map(|plan| plan.id.clone()).collect();
         let initial_report = discovery
             .run_plans(
                 plans,
@@ -195,12 +218,34 @@ impl CleanseOrchestrator {
             .await?;
         let verify_cancel = cancel.clone();
         let domain = self.config.authorization_domain_id.clone();
-        self.run_from_report(initial_report, cancel, || async move {
-            discovery
-                .run_plans(plans, skipped, &domain, verify_cancel)
-                .await
-        })
-        .await
+        let mut result = self
+            .run_from_report(initial_report, cancel, || async move {
+                discovery
+                    .run_plans(plans, skipped, &domain, verify_cancel)
+                    .await
+            })
+            .await?;
+        if result.status == CleanseRunStatus::Clean {
+            let ran_ids: BTreeSet<&str> = result
+                .report
+                .checks
+                .iter()
+                .filter(|check| check.is_complete_clean_exit())
+                .map(|check| check.id.as_str())
+                .collect();
+            let missing: Vec<String> = required_ids
+                .into_iter()
+                .filter(|req_id| !ran_ids.contains(req_id.as_str()))
+                .collect();
+            if !missing.is_empty() {
+                result.report.incomplete_reasons.push(format!(
+                    "required checker(s) did not complete cleanly: {}",
+                    missing.join(", ")
+                ));
+                result.status = CleanseRunStatus::Stalled;
+            }
+        }
+        Ok(result)
     }
 
     /// Orchestrate bounded file-disjoint repairs from an already-collected diagnostic report and
@@ -215,7 +260,7 @@ impl CleanseOrchestrator {
         VerifyFn: FnOnce() -> VerifyFut,
         VerifyFut: std::future::Future<Output = Result<CleanseDiagnosticReport, InsightError>>,
     {
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || initial_report.any_cancelled() {
             return Ok(CleanseLoopResult {
                 status: CleanseRunStatus::Cancelled,
                 workers_dispatched: 0,
@@ -223,9 +268,24 @@ impl CleanseOrchestrator {
                 outcomes: Vec::new(),
             });
         }
-        if initial_report.diagnostics.is_empty() {
+        if initial_report.is_verified_clean() {
             return Ok(CleanseLoopResult {
                 status: CleanseRunStatus::Clean,
+                workers_dispatched: 0,
+                report: initial_report,
+                outcomes: Vec::new(),
+            });
+        }
+        if initial_report.diagnostics.is_empty() {
+            let status = if initial_report.checks.is_empty()
+                && initial_report.incomplete_reasons.is_empty()
+            {
+                CleanseRunStatus::Unsupported
+            } else {
+                CleanseRunStatus::Stalled
+            };
+            return Ok(CleanseLoopResult {
+                status,
                 workers_dispatched: 0,
                 report: initial_report,
                 outcomes: Vec::new(),
@@ -340,9 +400,9 @@ impl CleanseOrchestrator {
         }
 
         let verified = verify_fn().await?;
-        let status = if cancel.is_cancelled() {
+        let status = if cancel.is_cancelled() || verified.any_cancelled() {
             CleanseRunStatus::Cancelled
-        } else if verified.diagnostics.is_empty() {
+        } else if verified.is_verified_clean() {
             CleanseRunStatus::Clean
         } else {
             CleanseRunStatus::Stalled

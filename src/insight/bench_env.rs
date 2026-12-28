@@ -21,11 +21,11 @@ use serde_json::json;
 use crate::{
     caps::{
         BENCH_PROGRAM_HANDLE, TOOLCHAIN_PROGRAM_HANDLE, process_spawn_capability,
-        require_non_empty_grants, require_process_spawn, workspace_read_footprint,
+        require_authorized_program_spawn, require_non_empty_grants, require_process_spawn,
+        workspace_read_footprint,
     },
     confined_exec::{
-        ConfinedCommandRequest, ConfinedExecPort, resolve_executable_outside_workspace,
-        validate_direct_executable,
+        ConfinedCommandRequest, ConfinedExecPort, ProgramAllowlist, validate_direct_executable,
     },
     error::{bounded_u64_to_f64, bounded_usize_to_f64, sanitize_output_text, truncate_utf8_bytes},
     limits::{InsightLimits, MAX_BENCH_ARGV_BYTES, MAX_BENCH_LAUNCHES},
@@ -71,30 +71,35 @@ struct BenchInput {
 
 /// Interleaved direct-argv micro-benchmark and output equivalence tool (`bench`).
 ///
-/// Refuses shells, launchers, and VCS binaries (`validate_direct_executable`), bounds total
-/// launches at [`MAX_BENCH_LAUNCHES`], and executes every run strictly under [`ConfinedExecPort`]
-/// (`oms-confinement`, `allow_network = false`).
+/// Refuses shells, launchers, scripting interpreters, and VCS binaries (`validate_direct_executable`),
+/// requires every variant binary to be authorized in the host-controlled [`ProgramAllowlist`],
+/// bounds total launches at [`MAX_BENCH_LAUNCHES`], and executes every run strictly under
+/// [`ConfinedExecPort`] (`oms-confinement`, `allow_network = false`).
 #[derive(Debug)]
 pub struct BenchTool {
     default_root_handle: String,
     workspace_dir: PathBuf,
     limits: InsightLimits,
     executor: Arc<dyn ConfinedExecPort>,
+    allowlist: Arc<ProgramAllowlist>,
 }
 
 impl BenchTool {
-    /// Construct a [`BenchTool`] bound to `workspace_dir` and confined `executor`.
+    /// Construct a [`BenchTool`] bound to `workspace_dir`, confined `executor`, and host-controlled
+    /// `allowlist`.
     pub fn new(
         default_root_handle: impl Into<String>,
         workspace_dir: impl Into<PathBuf>,
         limits: InsightLimits,
         executor: Arc<dyn ConfinedExecPort>,
+        allowlist: Arc<ProgramAllowlist>,
     ) -> Self {
         Self {
             default_root_handle: default_root_handle.into(),
             workspace_dir: workspace_dir.into(),
             limits: limits.clamped(),
             executor,
+            allowlist,
         }
     }
 }
@@ -147,8 +152,6 @@ impl Tool for BenchTool {
         ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
         require_non_empty_grants(&invocation)?;
-        let bench_handle = ResourceHandleId::new(BENCH_PROGRAM_HANDLE)?;
-        require_process_spawn(&invocation, &bench_handle, false)?;
 
         let input: BenchInput =
             serde_json::from_value(invocation.arguments_json.clone()).map_err(|error| {
@@ -161,6 +164,7 @@ impl Tool for BenchTool {
         }
 
         let mut unique_names = BTreeSet::new();
+        let mut variant_handles = Vec::with_capacity(input.variants.len());
         for variant in &input.variants {
             if variant.name.trim().is_empty() || variant.name.len() > 48 {
                 return Err(SdkError::InvalidArgument(
@@ -173,7 +177,7 @@ impl Tool for BenchTool {
                     variant.name
                 )));
             }
-            let Some(program) = variant.argv.first() else {
+            let Some((program, args)) = variant.argv.split_first() else {
                 return Err(SdkError::InvalidArgument(format!(
                     "variant `{}` must provide a non-empty argv",
                     variant.name
@@ -185,6 +189,16 @@ impl Tool for BenchTool {
                 ));
             }
             let _validated = validate_direct_executable(program).map_err(SdkError::from)?;
+            let authorized = require_authorized_program_spawn(
+                &invocation,
+                &[],
+                program,
+                args,
+                &self.workspace_dir,
+                &self.allowlist,
+                false,
+            )?;
+            variant_handles.push(authorized);
         }
 
         let mode = input.mode.unwrap_or(BenchMode::Bench);
@@ -257,12 +271,16 @@ impl Tool for BenchTool {
                     let Some((program, args)) = expanded.split_first() else {
                         continue;
                     };
+                    let Some(program_handle) = variant_handles.get(variant_idx).cloned() else {
+                        continue;
+                    };
                     let mut req = ConfinedCommandRequest::new(
                         program.clone(),
                         args.to_vec(),
                         self.workspace_dir.clone(),
                         format!("oms-bench-{}", invocation.logical_call_id.as_u64()),
-                    );
+                    )
+                    .with_program_handle(program_handle);
                     req.timeout = per_run_timeout;
                     req.max_capture_bytes = self.limits.max_capture_bytes;
 
@@ -429,26 +447,31 @@ struct EnvironmentInput {
 
 /// Confined local toolchain inspector and `env://` handle resolver (`environment`).
 ///
-/// Resolves executables strictly outside the untrusted workspace and probes versions through
-/// [`ConfinedExecPort`] (`oms-confinement`, 1 KiB output cap, short deadline).
+/// Resolves executables strictly outside the untrusted workspace through the host-controlled
+/// [`ProgramAllowlist`] and probes versions through [`ConfinedExecPort`] (`oms-confinement`,
+/// 1 KiB output cap, short deadline).
 #[derive(Debug)]
 pub struct EnvironmentTool {
     workspace_dir: PathBuf,
     limits: InsightLimits,
     executor: Arc<dyn ConfinedExecPort>,
+    allowlist: Arc<ProgramAllowlist>,
 }
 
 impl EnvironmentTool {
-    /// Construct an [`EnvironmentTool`] scoped to `workspace_dir` and confined `executor`.
+    /// Construct an [`EnvironmentTool`] scoped to `workspace_dir`, confined `executor`, and
+    /// host-controlled `allowlist`.
     pub fn new(
         workspace_dir: impl Into<PathBuf>,
         limits: InsightLimits,
         executor: Arc<dyn ConfinedExecPort>,
+        allowlist: Arc<ProgramAllowlist>,
     ) -> Self {
         Self {
             workspace_dir: workspace_dir.into(),
             limits: limits.clamped(),
             executor,
+            allowlist,
         }
     }
 }
@@ -500,20 +523,27 @@ impl Tool for EnvironmentTool {
             std::env::consts::ARCH
         )];
 
+        let version_args = vec!["--version".to_owned()];
         for &binary in input.toolchain.required_binaries() {
             if ctx.cancel.is_cancelled() {
                 return Err(SdkError::Cancelled(
                     "environment probe cancelled".to_owned(),
                 ));
             }
-            match resolve_executable_outside_workspace(binary, &self.workspace_dir) {
+            match self.allowlist.resolve_for_handle(
+                &probe_handle,
+                binary,
+                &version_args,
+                &self.workspace_dir,
+            ) {
                 Ok((resolved_path, _search_path)) => {
                     let mut req = ConfinedCommandRequest::new(
-                        resolved_path.to_string_lossy().into_owned(),
-                        vec!["--version".to_owned()],
+                        binary.to_owned(),
+                        version_args.clone(),
                         self.workspace_dir.clone(),
                         format!("oms-env-probe-{}", invocation.logical_call_id.as_u64()),
-                    );
+                    )
+                    .with_program_handle(probe_handle.clone());
                     req.timeout = Duration::from_millis(2_500);
                     req.max_capture_bytes = 1024;
                     let version = self

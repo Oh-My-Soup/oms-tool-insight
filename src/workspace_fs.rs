@@ -1,23 +1,28 @@
 //! Brokered (`HostCapProxy`) and handle-confined (`ConfinedRoot`) workspace reading with strict
 //! eligibility filtering, symlink refusal, and `CS-37` resource caps.
 
+mod confined;
+mod verification;
+
 use std::{collections::BTreeMap, path::Path};
 
+pub use confined::ConfinedRootReader;
 use oms_contracts::{RelativeResourcePath, ResourceHandleId, ToolInvocation};
-use oms_platform_fs_safe::{ConfinedRoot, EntryKind, WalkConfig, walk_confined};
 use oms_sdk::{
     EpochSnapshot, HostFsListRequest, HostFsReadRequest, SdkError, ToolExecutionContext,
 };
 use sha2::{Digest, Sha256};
+pub use verification::{
+    VerificationInputSnapshot, compute_verification_revision, is_verification_input_file,
+};
 
 use crate::{
     caps::{require_fs_list, require_fs_read},
-    error::InsightError,
     limits::{DEFAULT_BROKER_READ_CHUNK_BYTES, InsightLimits, MAX_LIST_ENTRIES_PER_DIR},
 };
 
 /// Build, vendor, and VCS directories excluded from code indexing and search.
-const DENIED_DIRS: &[&str] = &[
+pub(super) const DENIED_DIRS: &[&str] = &[
     ".git",
     ".hg",
     ".svn",
@@ -46,6 +51,26 @@ const DENIED_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
+/// Lockfiles excluded from semantic search and source symbol indexing, yet hashed into
+/// verification revisions so dependency changes always invalidate verification reuse.
+pub(super) const LOCKFILES: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "poetry.lock",
+    "Pipfile.lock",
+    "composer.lock",
+    "Gemfile.lock",
+    "go.sum",
+    "go.work.sum",
+    "flake.lock",
+    "uv.lock",
+    "pdm.lock",
+];
+
 /// Lockfiles and OS metadata files excluded from semantic search and source indexing.
 const DENIED_FILES: &[&str] = &[
     "Cargo.lock",
@@ -59,7 +84,10 @@ const DENIED_FILES: &[&str] = &[
     "composer.lock",
     "Gemfile.lock",
     "go.sum",
+    "go.work.sum",
     "flake.lock",
+    "uv.lock",
+    "pdm.lock",
     ".DS_Store",
     "Thumbs.db",
 ];
@@ -150,16 +178,19 @@ pub struct WorkspaceFileEntry {
     pub byte_size: u64,
 }
 
-/// Loaded UTF-8 workspace file normalized to LF line endings with SHA-256 content digest.
+/// Loaded UTF-8 workspace file normalized to LF line endings with SHA-256 content digests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedWorkspaceFile {
     /// Validated workspace-relative path.
     pub relative_path: RelativeResourcePath,
     /// LF-normalized UTF-8 text.
     pub text: String,
-    /// Lowercase hex SHA-256 digest of the normalized text.
+    /// Lowercase hex SHA-256 digest of the LF-normalized text.
     pub digest: String,
-    /// Original byte size reported before truncation checks.
+    /// Lowercase hex SHA-256 digest of the exact raw bytes observed on disk before LF/BOM
+    /// normalization.
+    pub raw_digest: String,
+    /// Verified complete file size in bytes.
     pub byte_size: u64,
     /// `true` when path heuristics classify this file as a test file.
     pub is_test: bool,
@@ -197,7 +228,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-const fn hex_nibble(nibble: u8) -> char {
+pub(super) const fn hex_nibble(nibble: u8) -> char {
     match nibble {
         0 => '0',
         1 => '1',
@@ -372,29 +403,50 @@ impl<'call> BrokeredWorkspaceReader<'call> {
         }
     }
 
-    /// Read one regular UTF-8 file strictly through `HostCapProxy::fs_read` up to `max_bytes`.
+    /// Read one complete regular UTF-8 file strictly through `HostCapProxy::fs_read` up to
+    /// `max_bytes`, failing closed on reported/observed truncation or concurrent size changes.
     pub async fn read_utf8_file(
         &self,
         relative_path: &RelativeResourcePath,
         max_bytes: usize,
     ) -> Result<LoadedWorkspaceFile, SdkError> {
+        self.read_utf8_file_classified(relative_path, max_bytes)
+            .await
+            .map_err(CheckedReadError::into_sdk_error)
+    }
+
+    pub(super) async fn read_raw_bytes_checked(
+        &self,
+        relative_path: &RelativeResourcePath,
+        max_bytes: usize,
+    ) -> Result<RawFileRead, CheckedReadError> {
         let cap_bytes = max_bytes.min(self.limits.max_file_bytes);
+        if cap_bytes == 0 {
+            return Err(CheckedReadError::TruncatedOrOversized(format!(
+                "file `{}` cannot be read with a 0-byte cap",
+                relative_path.as_str()
+            )));
+        }
         let max_u64 = u64::try_from(cap_bytes).unwrap_or(u64::MAX);
-        require_fs_read(self.invocation, self.root_handle, relative_path, max_u64)?;
+        require_fs_read(self.invocation, self.root_handle, relative_path, max_u64)
+            .map_err(CheckedReadError::Sdk)?;
 
         let mut buffer = Vec::new();
         let mut offset = 0u64;
-        let mut reported_total = 0u64;
+        let mut expected_total: Option<u64> = None;
 
         loop {
             if self.ctx.cancel.is_cancelled() {
-                return Err(SdkError::Cancelled(
+                return Err(CheckedReadError::Sdk(SdkError::Cancelled(
                     "brokered file read cancelled".to_owned(),
-                ));
+                )));
             }
             let remaining = cap_bytes.saturating_sub(buffer.len());
             if remaining == 0 {
-                break;
+                return Err(CheckedReadError::TruncatedOrOversized(format!(
+                    "file `{}` exceeded readable cap of {cap_bytes} bytes without reaching EOF",
+                    relative_path.as_str()
+                )));
             }
             let chunk_limit = u32::try_from(remaining)
                 .unwrap_or(DEFAULT_BROKER_READ_CHUNK_BYTES)
@@ -405,7 +457,8 @@ impl<'call> BrokeredWorkspaceReader<'call> {
                 self.root_handle,
                 relative_path,
                 chunk_limit_u64,
-            )?;
+            )
+            .map_err(CheckedReadError::Sdk)?;
 
             let response = self
                 .ctx
@@ -419,29 +472,103 @@ impl<'call> BrokeredWorkspaceReader<'call> {
                     policy_epoch: self.epochs.policy_epoch,
                     capability_epoch: self.epochs.capability_epoch,
                 })
-                .await?;
-            reported_total = response.total_size;
+                .await
+                .map_err(CheckedReadError::Sdk)?;
+
+            if response.total_size > max_u64 {
+                return Err(CheckedReadError::TruncatedOrOversized(format!(
+                    "file `{}` exceeds maximum readable size of {cap_bytes} bytes (reported {} bytes)",
+                    relative_path.as_str(),
+                    response.total_size
+                )));
+            }
+            if let Some(prev_total) = expected_total {
+                if response.total_size != prev_total {
+                    return Err(CheckedReadError::SizeRace(format!(
+                        "file `{}` changed size during brokered read (expected {prev_total} bytes, observed {} bytes)",
+                        relative_path.as_str(),
+                        response.total_size
+                    )));
+                }
+            } else {
+                expected_total = Some(response.total_size);
+            }
+
+            if response.content.len() > remaining {
+                return Err(CheckedReadError::TruncatedOrOversized(format!(
+                    "file `{}` returned {} bytes exceeding remaining cap of {remaining} bytes",
+                    relative_path.as_str(),
+                    response.content.len()
+                )));
+            }
+
             if response.content.is_empty() {
+                if response.eof {
+                    break;
+                }
+                return Err(CheckedReadError::SizeRace(format!(
+                    "file `{}` ended prematurely before EOF (read {} of {} bytes)",
+                    relative_path.as_str(),
+                    buffer.len(),
+                    response.total_size
+                )));
+            }
+
+            buffer.extend_from_slice(&response.content);
+            offset =
+                offset.saturating_add(u64::try_from(response.content.len()).unwrap_or(u64::MAX));
+
+            if response.eof {
                 break;
             }
-            let take = response.content.len().min(remaining);
-            if let Some(slice) = response.content.get(..take) {
-                buffer.extend_from_slice(slice);
-            }
-            offset = offset.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
-            if response.eof || buffer.len() >= cap_bytes {
-                break;
+            if buffer.len() >= cap_bytes {
+                return Err(CheckedReadError::TruncatedOrOversized(format!(
+                    "file `{}` reached cap of {cap_bytes} bytes without EOF (truncation refused)",
+                    relative_path.as_str()
+                )));
             }
         }
 
-        if buffer.contains(&0) {
-            return Err(SdkError::InvalidArgument(format!(
+        let observed_len = u64::try_from(buffer.len()).unwrap_or(u64::MAX);
+        if observed_len > max_u64 {
+            return Err(CheckedReadError::TruncatedOrOversized(format!(
+                "file `{}` observed {observed_len} bytes exceeding cap of {cap_bytes} bytes",
+                relative_path.as_str()
+            )));
+        }
+        if let Some(reported_total) = expected_total {
+            if observed_len != reported_total {
+                return Err(CheckedReadError::SizeRace(format!(
+                    "file `{}` observed {observed_len} bytes but broker reported {reported_total} bytes",
+                    relative_path.as_str()
+                )));
+            }
+        }
+
+        let raw_digest = sha256_hex(&buffer);
+        Ok(RawFileRead {
+            bytes: buffer,
+            raw_digest,
+            byte_size: observed_len,
+        })
+    }
+
+    async fn read_utf8_file_classified(
+        &self,
+        relative_path: &RelativeResourcePath,
+        max_bytes: usize,
+    ) -> Result<LoadedWorkspaceFile, CheckedReadError> {
+        let raw = self
+            .read_raw_bytes_checked(relative_path, max_bytes)
+            .await?;
+        if raw.bytes.contains(&0) {
+            return Err(CheckedReadError::NonUtf8(format!(
                 "file `{}` contains NUL bytes and is not UTF-8 text",
                 relative_path.as_str()
             )));
         }
-        let raw_text = String::from_utf8(buffer).map_err(|_| {
-            SdkError::InvalidArgument(format!(
+        let raw_text = String::from_utf8(raw.bytes).map_err(|_| {
+            CheckedReadError::NonUtf8(format!(
                 "file `{}` is not valid UTF-8 text",
                 relative_path.as_str()
             ))
@@ -453,7 +580,8 @@ impl<'call> BrokeredWorkspaceReader<'call> {
             relative_path: relative_path.clone(),
             text,
             digest,
-            byte_size: reported_total,
+            raw_digest: raw.raw_digest,
+            byte_size: raw.byte_size,
             is_test,
         })
     }
@@ -561,7 +689,8 @@ impl<'call> BrokeredWorkspaceReader<'call> {
         Ok((entries, gaps))
     }
 
-    /// Load a bounded [`WorkspaceSnapshot`] of source files under `anchor` via `HostCapProxy`.
+    /// Load a bounded [`WorkspaceSnapshot`] of source files under `anchor` via `HostCapProxy`,
+    /// rejecting list/read growth races fail-closed.
     pub async fn load_snapshot(
         &self,
         anchor: &RelativeResourcePath,
@@ -582,31 +711,59 @@ impl<'call> BrokeredWorkspaceReader<'call> {
                 oversized = oversized.saturating_add(1);
                 continue;
             }
-            let next_total = total_bytes.saturating_add(
-                usize::try_from(entry.byte_size).unwrap_or(self.limits.max_file_bytes),
-            );
-            if next_total > self.limits.max_total_bytes {
+            let remaining_budget = self.limits.max_total_bytes.saturating_sub(total_bytes);
+            if remaining_budget == 0
+                || entry.byte_size > u64::try_from(remaining_budget).unwrap_or(u64::MAX)
+            {
                 gaps.push(format!(
                     "workspace byte budget reached at {} bytes",
                     self.limits.max_total_bytes
                 ));
                 break;
             }
+            let read_cap = self.limits.max_file_bytes.min(remaining_budget);
             match self
-                .read_utf8_file(&entry.relative_path, self.limits.max_file_bytes)
+                .read_utf8_file_classified(&entry.relative_path, read_cap)
                 .await
             {
                 Ok(loaded) => {
-                    total_bytes = total_bytes.saturating_add(loaded.text.len());
+                    if loaded.byte_size != entry.byte_size {
+                        return Err(SdkError::FenceConflict(format!(
+                            "file `{}` changed size between listing ({} bytes) and read ({} bytes)",
+                            entry.relative_path.as_str(),
+                            entry.byte_size,
+                            loaded.byte_size
+                        )));
+                    }
+                    let actual_bytes = usize::try_from(loaded.byte_size).unwrap_or(usize::MAX);
+                    if total_bytes.saturating_add(actual_bytes) > self.limits.max_total_bytes {
+                        return Err(SdkError::FenceConflict(format!(
+                            "file `{}` exceeded workspace byte budget due to concurrent growth",
+                            entry.relative_path.as_str()
+                        )));
+                    }
+                    total_bytes = total_bytes.saturating_add(actual_bytes);
                     files.insert(loaded.relative_path.as_str().to_owned(), loaded);
                 }
-                Err(SdkError::CapabilityDenied(reason)) => {
-                    return Err(SdkError::CapabilityDenied(reason));
+                Err(CheckedReadError::TruncatedOrOversized(detail)) => {
+                    return Err(SdkError::FenceConflict(format!(
+                        "list/read growth race on `{}` (listed {} bytes): {detail}",
+                        entry.relative_path.as_str(),
+                        entry.byte_size
+                    )));
                 }
-                Err(SdkError::Cancelled(reason)) => {
-                    return Err(SdkError::Cancelled(reason));
+                Err(CheckedReadError::SizeRace(detail)) => {
+                    return Err(SdkError::FenceConflict(detail));
                 }
-                Err(_) => {
+                Err(CheckedReadError::Sdk(
+                    error @ (SdkError::CapabilityDenied(_)
+                    | SdkError::Cancelled(_)
+                    | SdkError::StaleEpoch(_)
+                    | SdkError::FenceConflict(_)),
+                )) => {
+                    return Err(error);
+                }
+                Err(CheckedReadError::NonUtf8(_) | CheckedReadError::Sdk(_)) => {
                     skipped = skipped.saturating_add(1);
                 }
             }
@@ -629,131 +786,25 @@ impl<'call> BrokeredWorkspaceReader<'call> {
     }
 }
 
-/// Host-side handle-confined workspace reader strictly backed by [`ConfinedRoot`].
-///
-/// Resolves every component relative to the open directory handle without following symlinks.
-pub struct ConfinedRootReader {
-    root: ConfinedRoot,
-    limits: InsightLimits,
+pub(super) struct RawFileRead {
+    pub(super) bytes: Vec<u8>,
+    pub(super) raw_digest: String,
+    pub(super) byte_size: u64,
 }
 
-impl ConfinedRootReader {
-    /// Open `workspace_dir` as a handle-confined [`ConfinedRoot`].
-    pub fn open(workspace_dir: &Path, limits: &InsightLimits) -> Result<Self, InsightError> {
-        let root = ConfinedRoot::open(workspace_dir)?;
-        Ok(Self {
-            root,
-            limits: limits.clamped(),
-        })
-    }
+pub(super) enum CheckedReadError {
+    TruncatedOrOversized(String),
+    SizeRace(String),
+    NonUtf8(String),
+    Sdk(SdkError),
+}
 
-    /// Borrow the underlying [`ConfinedRoot`].
-    pub const fn root(&self) -> &ConfinedRoot {
-        &self.root
-    }
-
-    /// Read a regular UTF-8 file beneath the confined root without following symlinks.
-    pub fn read_utf8_file(&self, rel: &str) -> Result<LoadedWorkspaceFile, InsightError> {
-        let relative_path = RelativeResourcePath::parse(rel)?;
-        let stat = self.root.stat_entry(relative_path.as_str())?;
-        if stat.kind == EntryKind::Symlink {
-            return Err(InsightError::workspace_escape(format!(
-                "refused symlink `{}` beneath confined root",
-                relative_path.as_str()
-            )));
+impl CheckedReadError {
+    fn into_sdk_error(self) -> SdkError {
+        match self {
+            Self::TruncatedOrOversized(msg) | Self::NonUtf8(msg) => SdkError::InvalidArgument(msg),
+            Self::SizeRace(msg) => SdkError::FenceConflict(msg),
+            Self::Sdk(error) => error,
         }
-        if stat.kind != EntryKind::File {
-            return Err(InsightError::invalid_argument(
-                "path",
-                format!("`{}` is not a regular file", relative_path.as_str()),
-            ));
-        }
-        let read = self
-            .root
-            .read_file_bounded(relative_path.as_str(), self.limits.max_file_bytes)?;
-        if read.truncated {
-            return Err(InsightError::LimitExceeded {
-                limit_name: "max_file_bytes",
-                limit: self.limits.max_file_bytes,
-                observed: usize::try_from(read.total_size_bytes).unwrap_or(usize::MAX),
-            });
-        }
-        if read.bytes.contains(&0) {
-            return Err(InsightError::invalid_argument(
-                "path",
-                format!("`{}` is binary", relative_path.as_str()),
-            ));
-        }
-        let raw = String::from_utf8(read.bytes).map_err(|_| {
-            InsightError::invalid_argument(
-                "path",
-                format!("`{}` is not valid UTF-8", relative_path.as_str()),
-            )
-        })?;
-        let text = normalize_lf(&raw);
-        let digest = sha256_hex(text.as_bytes());
-        let is_test = is_test_path(relative_path.as_str());
-        Ok(LoadedWorkspaceFile {
-            relative_path,
-            text,
-            digest,
-            byte_size: read.total_size_bytes,
-            is_test,
-        })
-    }
-
-    /// Walk all regular non-symlink files beneath the confined root up to configured limits.
-    pub fn list_files(
-        &self,
-        include_hidden: bool,
-    ) -> Result<(Vec<WorkspaceFileEntry>, Vec<String>), InsightError> {
-        let report = walk_confined(
-            &self.root,
-            &WalkConfig {
-                max_depth: self.limits.max_walk_depth,
-                max_entries: self.limits.max_files.saturating_mul(2),
-                include_hidden,
-                ..WalkConfig::default()
-            },
-        )?;
-        let mut entries = Vec::new();
-        let mut gaps = Vec::new();
-        if let Some(reason) = report.limit_reason {
-            gaps.push(format!("confined walk limited: {reason:?}"));
-        }
-        if !report.problems.is_empty() {
-            gaps.push(format!(
-                "{} confined walk problem(s) skipped",
-                report.problems.len()
-            ));
-        }
-        for entry in report.entries {
-            if entry.file_type != EntryKind::File {
-                continue;
-            }
-            if !is_eligible_workspace_path(&entry.rel_path, include_hidden) {
-                continue;
-            }
-            let Ok(relative_path) = RelativeResourcePath::parse(&entry.rel_path) else {
-                continue;
-            };
-            if entries.len() >= self.limits.max_files {
-                gaps.push(format!(
-                    "workspace file cap reached at {}",
-                    self.limits.max_files
-                ));
-                break;
-            }
-            entries.push(WorkspaceFileEntry {
-                relative_path,
-                byte_size: entry.byte_len,
-            });
-        }
-        entries.sort_by(|left, right| {
-            left.relative_path
-                .as_str()
-                .cmp(right.relative_path.as_str())
-        });
-        Ok((entries, gaps))
     }
 }

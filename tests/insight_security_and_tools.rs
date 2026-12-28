@@ -20,8 +20,9 @@ use oms_sdk::{
 use oms_tool_insight::{
     BENCH_PROGRAM_HANDLE, CHECKER_PROGRAM_HANDLE, ConfinedCommandRequest, ConfinedCommandResult,
     ConfinedExecPort, ConfinedRootReader, DEFAULT_ROOT_HANDLE, EvidenceLedger, InsightError,
-    InsightLimits, InsightPack, InsightPackConfig, JfindConfig, JfindTool, MODULE_ID, PUBLISHER_ID,
-    TOOLCHAIN_PROGRAM_HANDLE, build_rpc_server, handshake_info,
+    InsightLimits, InsightPack, InsightPackConfig, JfindConfig, JfindTool, MODULE_ID,
+    OmsConfinedExecutor, PUBLISHER_ID, ProgramAllowlist, TOOLCHAIN_PROGRAM_HANDLE,
+    VerificationEvidenceKind, build_rpc_server, handshake_info,
     insight::{RecordVerificationInput, TrackedChangeRecord},
     module_manifest_toml,
 };
@@ -584,6 +585,15 @@ async fn verify_probe_bench_and_environment_enforce_exec_scheduling_and_confined
     let exec = MockConfinedExec::with_responses(vec![
         ConfinedCommandResult {
             exit_code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 9,
+        },
+        ConfinedCommandResult {
+            exit_code: Some(0),
             stdout: "test result: ok. 4 passed".to_owned(),
             stderr: String::new(),
             truncated: false,
@@ -621,7 +631,13 @@ async fn verify_probe_bench_and_environment_enforce_exec_scheduling_and_confined
     ]);
     let pack = InsightPack::new(
         InsightPackConfig::new(temp.path())
-            .with_executor(Arc::clone(&exec) as Arc<dyn ConfinedExecPort>),
+            .with_executor(Arc::clone(&exec) as Arc<dyn ConfinedExecPort>)
+            .allow_bench_executable("echo", None)
+            .unwrap()
+            .allow_bench_executable("tool-a", None)
+            .unwrap()
+            .allow_bench_executable("tool-b", None)
+            .unwrap(),
     );
     let fs = sample_workspace();
 
@@ -647,23 +663,20 @@ async fn verify_probe_bench_and_environment_enforce_exec_scheduling_and_confined
     let denied_verify = pack
         .verify()
         .execute(
-            make_invocation(
-                "verify",
-                json!({ "commands": [["cargo", "test"]] }),
-                vec![full_fs_read_grant()],
-            ),
+            make_invocation("verify", json!({}), vec![full_fs_read_grant()]),
             make_ctx(Arc::clone(&fs) as Arc<dyn HostCapProxy>),
         )
         .await;
     assert!(matches!(denied_verify, Err(SdkError::CapabilityDenied(_))));
 
-    // Verify succeeds with ProcessSpawn + FsRead, records into EvidenceLedger, and supports reuse.
+    // Discovered verify succeeds with ProcessSpawn + FsRead, records into EvidenceLedger, and
+    // supports local reuse when workspace inputs remain unchanged.
     let verify_out = pack
         .verify()
         .execute(
             make_invocation(
                 "verify",
-                json!({ "commands": [["cargo", "test"]] }),
+                json!({}),
                 vec![full_fs_read_grant(), spawn_grant(CHECKER_PROGRAM_HANDLE)],
             ),
             make_ctx(Arc::clone(&fs) as Arc<dyn HostCapProxy>),
@@ -671,14 +684,14 @@ async fn verify_probe_bench_and_environment_enforce_exec_scheduling_and_confined
         .await
         .unwrap();
     assert!(!verify_out.is_error);
-    assert_eq!(exec.call_count(), 1);
+    assert_eq!(exec.call_count(), 2);
 
     let reused_out = pack
         .verify()
         .execute(
             make_invocation(
                 "verify",
-                json!({ "commands": [["cargo", "test"]], "reuse": true }),
+                json!({ "reuse": true }),
                 vec![full_fs_read_grant(), spawn_grant(CHECKER_PROGRAM_HANDLE)],
             ),
             make_ctx(Arc::clone(&fs) as Arc<dyn HostCapProxy>),
@@ -686,7 +699,7 @@ async fn verify_probe_bench_and_environment_enforce_exec_scheduling_and_confined
         .await
         .unwrap();
     assert_eq!(reused_out.details_json["reused"], true);
-    assert_eq!(exec.call_count(), 1);
+    assert_eq!(exec.call_count(), 2);
 
     // Probe executes in disposable TempDir and asserts expectations.
     let probe_out = pack
@@ -779,6 +792,7 @@ fn evidence_ledger_detects_checksum_tampering_and_blocks_external_reuse() {
             scope: "scope-a".to_owned(),
             revision: rev.clone(),
             selection_hash: sel.clone(),
+            evidence_kind: VerificationEvidenceKind::DiscoveredPlan,
             paths: vec!["src/lib.rs".to_owned()],
             agent: "main".to_owned(),
             recorded_at_unix_ms: 1_700_000_000_000,
@@ -872,13 +886,19 @@ async fn real_oms_confined_executor_runs_probe_command_when_host_supports_confin
         return;
     }
     let workspace = tempfile::tempdir().unwrap();
-    let executor = oms_tool_insight::OmsConfinedExecutor;
+    let echo_handle = ResourceHandleId::new("smoke-echo").unwrap();
+    let mut allowlist = ProgramAllowlist::default();
+    allowlist
+        .allow_direct_executable(echo_handle.clone(), "echo", None)
+        .unwrap();
+    let executor = OmsConfinedExecutor::with_allowlist(Arc::new(allowlist));
     let request = ConfinedCommandRequest::new(
         "echo",
         vec!["confined-ok".to_owned()],
         workspace.path().to_path_buf(),
         "oms-tool-insight-confinement-smoke",
-    );
+    )
+    .with_program_handle(echo_handle);
     let outcome = executor
         .execute(request, CancelSignal::never())
         .await
@@ -1065,10 +1085,10 @@ async fn sessions_isolate_context_delta_snapshots_and_evidence_ledger_scopes() {
     assert!(out_s2.details_json["shown_lines"].as_u64().unwrap() > 0);
     assert!(!first_text(&out_s2).contains("already visible"));
 
-    // Session 1 records passing verification under label "ci".
+    // Session 1 records passing discovered verification under label "ci".
     let mut verify_s1 = make_invocation(
         "verify",
-        json!({ "commands": [["cargo", "test"]], "evidence_scope": "ci" }),
+        json!({ "evidence_scope": "ci" }),
         vec![full_fs_read_grant(), spawn_grant(CHECKER_PROGRAM_HANDLE)],
     );
     verify_s1.session_id = SessionId::new(1);
@@ -1080,12 +1100,12 @@ async fn sessions_isolate_context_delta_snapshots_and_evidence_ledger_scopes() {
         )
         .await
         .unwrap();
-    assert_eq!(exec.call_count(), 1);
+    assert_eq!(exec.call_count(), 2);
 
     // Session 2 attempting to spoof "session:1" or "session:1:ci" is rejected fail-closed.
     let mut spoof_s2 = make_invocation(
         "verify",
-        json!({ "commands": [["cargo", "test"]], "evidence_scope": "session:1:ci", "reuse": true }),
+        json!({ "evidence_scope": "session:1:ci", "reuse": true }),
         vec![full_fs_read_grant(), spawn_grant(CHECKER_PROGRAM_HANDLE)],
     );
     spoof_s2.session_id = SessionId::new(2);
@@ -1098,7 +1118,7 @@ async fn sessions_isolate_context_delta_snapshots_and_evidence_ledger_scopes() {
     // Session 2 using same label "ci" with reuse=true CANNOT reuse Session 1's evidence.
     let mut verify_s2 = make_invocation(
         "verify",
-        json!({ "commands": [["cargo", "test"]], "evidence_scope": "ci", "reuse": true }),
+        json!({ "evidence_scope": "ci", "reuse": true }),
         vec![full_fs_read_grant(), spawn_grant(CHECKER_PROGRAM_HANDLE)],
     );
     verify_s2.session_id = SessionId::new(2);
@@ -1111,7 +1131,7 @@ async fn sessions_isolate_context_delta_snapshots_and_evidence_ledger_scopes() {
         .await
         .unwrap();
     assert_ne!(v2.details_json["reused"], true);
-    assert_eq!(exec.call_count(), 2);
+    assert_eq!(exec.call_count(), 4);
 }
 
 #[tokio::test]

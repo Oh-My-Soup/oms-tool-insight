@@ -33,24 +33,31 @@ pub mod workspace_fs;
 use std::sync::Arc;
 
 pub use caps::{
-    BENCH_PROGRAM_HANDLE, CHECKER_PROGRAM_HANDLE, DEFAULT_ROOT_HANDLE, TOOLCHAIN_PROGRAM_HANDLE,
+    BENCH_PROGRAM_HANDLE, CHECKER_BIOME_HANDLE, CHECKER_CARGO_HANDLE, CHECKER_ESLINT_HANDLE,
+    CHECKER_GO_HANDLE, CHECKER_MYPY_HANDLE, CHECKER_PROGRAM_HANDLE, CHECKER_PYRIGHT_HANDLE,
+    CHECKER_RUFF_HANDLE, CHECKER_SHELLCHECK_HANDLE, CHECKER_TSC_HANDLE, DEFAULT_ROOT_HANDLE,
+    JUDGE_SECRET_OPERATION, TOOLCHAIN_PROGRAM_HANDLE, network_connect_capability,
+    secret_use_capability,
 };
 pub use confined_exec::{
-    ConfinedCommandRequest, ConfinedCommandResult, ConfinedExecPort, OmsConfinedExecutor,
+    BrokeredExecutable, ConfinedCommandRequest, ConfinedCommandResult, ConfinedExecPort,
+    ExecutableArgPolicy, OmsConfinedExecutor, ProgramAllowlist, confined_resource_limits,
     is_forbidden_extra_env_key, resolve_executable_outside_workspace, validate_direct_executable,
+    validate_finite_rlimits,
 };
 pub use error::{
     InsightError, REDACTED_MARKER, sanitize_output_text, scrub_secrets, truncate_utf8_bytes,
 };
 pub use insight::{
-    BenchTool, ChangesTool, ContextDeltaTool, ContractTool, DigestTool, EnvironmentTool,
-    EvidenceLedger, ImpactTool, InsightPack, InsightPackConfig, ProbeTool, SliceTool, SurveyTool,
-    VerifyTool,
+    BenchTool, BrokeredCheckSpec, ChangesTool, ContextDeltaTool, ContractTool, DigestTool,
+    EnvironmentTool, EvidenceLedger, ImpactTool, InsightPack, InsightPackConfig, ProbeTool,
+    SliceTool, SurveyTool, VerificationEvidenceKind, VerifyTool,
 };
 pub use jfind::{
     BrokeredHttpJudge, BrokeredHttpJudgeConfig, JfindConfig, JfindHit, JfindResult, JfindTool,
-    JudgeDnsResolver, LexicalFallbackJudge, LexicalPriorRanker, PassageJudgePort,
-    StaticJudgeDnsResolver, TokioJudgeDnsResolver, is_forbidden_ip, validate_judge_endpoint_url,
+    JudgeDnsResolver, JudgeEgressAuthority, LexicalFallbackJudge, LexicalPriorRanker,
+    PassageJudgePort, StaticJudgeDnsResolver, TokioJudgeDnsResolver, canonical_https_origin,
+    is_forbidden_ip, validate_judge_endpoint_url,
 };
 pub use limits::{
     DEFAULT_MAX_CLEANSE_WORKERS, DEFAULT_MAX_COMPRESS_ROUNDS, DEFAULT_MAX_FILE_BYTES,
@@ -61,8 +68,9 @@ use oms_contracts::{ContractSlot, TrustClass};
 use oms_sdk::{RpcToolServer, default_handshake_info};
 use oms_wire::{WireLimits, proto::HandshakeInfo};
 pub use workspace_fs::{
-    BrokeredWorkspaceReader, ConfinedRootReader, LoadedWorkspaceFile, WorkspaceFileEntry,
-    WorkspaceSnapshot,
+    BrokeredWorkspaceReader, ConfinedRootReader, LoadedWorkspaceFile, VerificationInputSnapshot,
+    WorkspaceFileEntry, WorkspaceSnapshot, compute_verification_revision,
+    is_verification_input_file,
 };
 
 /// Canonical OMS module identifier advertised in `oms-module.toml` and RPC `Hello`.

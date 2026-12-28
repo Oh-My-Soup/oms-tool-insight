@@ -1,16 +1,18 @@
 //! Multi-checker diagnostic parser and incremental stream framing for `cleanse` and `verify`.
 
-use std::{collections::BTreeSet, path::Path, sync::OnceLock};
+mod formats;
 
-use oms_contracts::RelativeResourcePath;
-use regex::Regex;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use std::{collections::BTreeSet, path::Path};
 
-use crate::{
-    error::sanitize_output_text,
-    limits::{HARD_MAX_CAPTURE_BYTES, MAX_CLEANSE_DIAGNOSTICS},
+use formats::{
+    parse_biome_json_checked, parse_eslint_json_checked, parse_generic_lines,
+    parse_pyright_json_checked, parse_ruff_json_checked, parse_rust_json_checked,
+    parse_rust_test_checked, parse_shellcheck_json_checked,
 };
+use oms_contracts::RelativeResourcePath;
+use serde::{Deserialize, Serialize};
+
+use crate::limits::{HARD_MAX_CAPTURE_BYTES, MAX_CLEANSE_DIAGNOSTICS};
 
 /// Normalized severity level across language checker formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -152,6 +154,18 @@ pub fn diagnostic_key(diag: &CleanseDiagnostic) -> String {
     )
 }
 
+/// Structured outcome returned by [`DiagnosticParser::parse_checked`], surfacing parser
+/// incompleteness (malformed JSON, unexpected schema, or capped diagnostics) fail-closed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiagnosticParseOutcome {
+    /// Parsed and deduplicated diagnostics (capped at [`MAX_CLEANSE_DIAGNOSTICS`]).
+    pub diagnostics: Vec<CleanseDiagnostic>,
+    /// `true` when structured output could not be parsed completely or diagnostics were capped.
+    pub incomplete: bool,
+    /// Optional human-readable explanation when [`Self::incomplete`] is `true`.
+    pub reason: Option<String>,
+}
+
 /// Multi-format checker diagnostic parser normalizing paths inside the project root.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DiagnosticParser;
@@ -160,26 +174,58 @@ impl DiagnosticParser {
     /// Parse checker output according to `kind`, deduplicating and capping at
     /// [`MAX_CLEANSE_DIAGNOSTICS`].
     pub fn parse(kind: ParserKind, input: &DiagnosticParseInput<'_>) -> Vec<CleanseDiagnostic> {
-        let mut parsed = match kind {
-            ParserKind::RustJson => parse_rust_json(input),
-            ParserKind::RustTest => parse_rust_test(input),
-            ParserKind::RuffJson => parse_ruff_json(input),
-            ParserKind::PyrightJson => parse_pyright_json(input),
-            ParserKind::EslintJson => parse_eslint_json(input),
-            ParserKind::BiomeJson => parse_biome_json(input),
-            ParserKind::ShellcheckJson => parse_shellcheck_json(input),
-            ParserKind::Go | ParserKind::Mypy | ParserKind::Generic => parse_generic_lines(input),
+        Self::parse_checked(kind, input).diagnostics
+    }
+
+    /// Parse checker output according to `kind` while reporting any malformed JSON, unexpected
+    /// schema, or diagnostic-cap truncation via [`DiagnosticParseOutcome::incomplete`].
+    pub fn parse_checked(
+        kind: ParserKind,
+        input: &DiagnosticParseInput<'_>,
+    ) -> DiagnosticParseOutcome {
+        let (mut parsed, mut incomplete, mut reason) = match kind {
+            ParserKind::RustJson => parse_rust_json_checked(input),
+            ParserKind::RustTest => parse_rust_test_checked(input),
+            ParserKind::RuffJson => parse_ruff_json_checked(input),
+            ParserKind::PyrightJson => parse_pyright_json_checked(input),
+            ParserKind::EslintJson => parse_eslint_json_checked(input),
+            ParserKind::BiomeJson => parse_biome_json_checked(input),
+            ParserKind::ShellcheckJson => parse_shellcheck_json_checked(input),
+            ParserKind::Go | ParserKind::Mypy | ParserKind::Generic => {
+                (parse_generic_lines(input), false, None)
+            }
         };
         if parsed.is_empty() && kind != ParserKind::Generic {
             parsed = parse_generic_lines(input);
         }
-        deduplicate_diagnostics(parsed)
+        let (diagnostics, cap_hit) = Self::deduplicate_checked(parsed);
+        if cap_hit {
+            incomplete = true;
+            if reason.is_none() {
+                reason = Some(format!(
+                    "diagnostic count exceeded cap of {MAX_CLEANSE_DIAGNOSTICS}"
+                ));
+            }
+        }
+        DiagnosticParseOutcome {
+            diagnostics,
+            incomplete,
+            reason,
+        }
     }
 
     /// Deduplicate diagnostics across checkers while preserving order and enforcing
     /// [`MAX_CLEANSE_DIAGNOSTICS`].
     pub fn deduplicate(diagnostics: Vec<CleanseDiagnostic>) -> Vec<CleanseDiagnostic> {
-        deduplicate_diagnostics(diagnostics)
+        Self::deduplicate_checked(diagnostics).0
+    }
+
+    /// Deduplicate diagnostics and also return `true` when additional distinct diagnostics were
+    /// dropped due to [`MAX_CLEANSE_DIAGNOSTICS`].
+    pub fn deduplicate_checked(
+        diagnostics: Vec<CleanseDiagnostic>,
+    ) -> (Vec<CleanseDiagnostic>, bool) {
+        deduplicate_diagnostics_checked(diagnostics)
     }
 }
 
@@ -357,18 +403,23 @@ fn take_complete_json_prefix(buffer: &mut String) -> String {
     ready
 }
 
-fn deduplicate_diagnostics(diagnostics: Vec<CleanseDiagnostic>) -> Vec<CleanseDiagnostic> {
+fn deduplicate_diagnostics_checked(
+    diagnostics: Vec<CleanseDiagnostic>,
+) -> (Vec<CleanseDiagnostic>, bool) {
     let mut seen = BTreeSet::new();
     let mut unique = Vec::new();
+    let mut truncated = false;
     for diag in diagnostics {
+        if !seen.insert(diagnostic_key(&diag)) {
+            continue;
+        }
         if unique.len() >= MAX_CLEANSE_DIAGNOSTICS {
+            truncated = true;
             break;
         }
-        if seen.insert(diagnostic_key(&diag)) {
-            unique.push(diag);
-        }
+        unique.push(diag);
     }
-    unique
+    (unique, truncated)
 }
 
 fn append_bounded_stream_chunk(buffer: &mut String, chunk: &str, cap_bytes: usize) {
@@ -380,7 +431,7 @@ fn append_bounded_stream_chunk(buffer: &mut String, chunk: &str, cap_bytes: usiz
     buffer.push_str(slice);
 }
 
-fn normalize_project_file(
+pub(super) fn normalize_project_file(
     raw_file: &str,
     project_root: &Path,
     checker_cwd: &Path,
@@ -455,416 +506,10 @@ fn strip_normalized_path_prefix<'input>(path: &'input str, prefix: &str) -> Opti
     }
 }
 
-fn map_severity(raw: &str) -> CleanseSeverity {
+pub(super) fn map_severity(raw: &str) -> CleanseSeverity {
     match raw.trim().to_ascii_lowercase().as_str() {
         "error" | "fatal" | "fail" | "failed" | "2" => CleanseSeverity::Error,
         "warning" | "warn" | "1" => CleanseSeverity::Warning,
         _ => CleanseSeverity::Info,
     }
-}
-
-fn parse_rust_json(input: &DiagnosticParseInput<'_>) -> Vec<CleanseDiagnostic> {
-    let mut out = Vec::new();
-    for line in input.stdout.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        if value.get("reason").and_then(Value::as_str) != Some("compiler-message") {
-            continue;
-        }
-        let Some(msg) = value.get("message") else {
-            continue;
-        };
-        let level = msg.get("level").and_then(Value::as_str).unwrap_or("error");
-        if matches!(level, "note" | "help") {
-            continue;
-        }
-        let text = msg
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if text.is_empty() || text.starts_with("aborting due to") || text.contains("generated ") {
-            continue;
-        }
-        let code = msg
-            .get("code")
-            .and_then(|obj| obj.get("code"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let primary_span = msg
-            .get("spans")
-            .and_then(Value::as_array)
-            .and_then(|spans| {
-                spans
-                    .iter()
-                    .find(|span| {
-                        span.get("is_primary")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                    })
-                    .or_else(|| spans.first())
-            });
-        let file = primary_span
-            .and_then(|span| span.get("file_name"))
-            .and_then(Value::as_str)
-            .and_then(|raw| normalize_project_file(raw, input.project_root, input.checker_cwd));
-        let line_no = primary_span
-            .and_then(|span| span.get("line_start"))
-            .and_then(Value::as_u64)
-            .and_then(|val| u32::try_from(val).ok());
-        let col_no = primary_span
-            .and_then(|span| span.get("column_start"))
-            .and_then(Value::as_u64)
-            .and_then(|val| u32::try_from(val).ok());
-        let suggestion = primary_span
-            .and_then(|span| span.get("suggested_replacement"))
-            .and_then(Value::as_str)
-            .filter(|text_val| !text_val.is_empty())
-            .map(sanitize_output_text);
-
-        out.push(CleanseDiagnostic {
-            checker: input.checker.to_owned(),
-            file,
-            line: line_no,
-            column: col_no,
-            code,
-            severity: map_severity(level),
-            message: sanitize_output_text(text),
-            suggestion,
-        });
-    }
-    out
-}
-
-fn parse_rust_test(input: &DiagnosticParseInput<'_>) -> Vec<CleanseDiagnostic> {
-    let mut out = parse_rust_json(input);
-    for stream in [input.stdout, input.stderr] {
-        for line in stream.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("test ") {
-                if let Some(name) = rest.strip_suffix(" ... FAILED") {
-                    out.push(CleanseDiagnostic {
-                        checker: input.checker.to_owned(),
-                        file: None,
-                        line: None,
-                        column: None,
-                        code: Some("RUST_TEST".to_owned()),
-                        severity: CleanseSeverity::Error,
-                        message: sanitize_output_text(&format!("test failed: {}", name.trim())),
-                        suggestion: None,
-                    });
-                }
-            }
-        }
-    }
-    out
-}
-
-fn parse_ruff_json(input: &DiagnosticParseInput<'_>) -> Vec<CleanseDiagnostic> {
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(input.stdout.trim()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let message = item
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if message.is_empty() {
-            continue;
-        }
-        let file = item
-            .get("filename")
-            .and_then(Value::as_str)
-            .and_then(|raw| normalize_project_file(raw, input.project_root, input.checker_cwd));
-        let loc = item.get("location");
-        let line = loc
-            .and_then(|obj| obj.get("row"))
-            .and_then(Value::as_u64)
-            .and_then(|val| u32::try_from(val).ok());
-        let column = loc
-            .and_then(|obj| obj.get("column"))
-            .and_then(Value::as_u64)
-            .and_then(|val| u32::try_from(val).ok());
-        let code = item
-            .get("code")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let suggestion = item
-            .get("fix")
-            .and_then(|obj| obj.get("message"))
-            .and_then(Value::as_str)
-            .map(sanitize_output_text);
-        out.push(CleanseDiagnostic {
-            checker: input.checker.to_owned(),
-            file,
-            line,
-            column,
-            code,
-            severity: CleanseSeverity::Error,
-            message: sanitize_output_text(message),
-            suggestion,
-        });
-    }
-    out
-}
-
-fn parse_pyright_json(input: &DiagnosticParseInput<'_>) -> Vec<CleanseDiagnostic> {
-    let Ok(value) = serde_json::from_str::<Value>(input.stdout.trim()) else {
-        return Vec::new();
-    };
-    let Some(items) = value.get("generalDiagnostics").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let message = item
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if message.is_empty() {
-            continue;
-        }
-        let file = item
-            .get("file")
-            .and_then(Value::as_str)
-            .and_then(|raw| normalize_project_file(raw, input.project_root, input.checker_cwd));
-        let start = item.get("range").and_then(|obj| obj.get("start"));
-        let line = start
-            .and_then(|obj| obj.get("line"))
-            .and_then(Value::as_u64)
-            .and_then(|val| u32::try_from(val.saturating_add(1)).ok());
-        let column = start
-            .and_then(|obj| obj.get("character"))
-            .and_then(Value::as_u64)
-            .and_then(|val| u32::try_from(val.saturating_add(1)).ok());
-        let severity = item
-            .get("severity")
-            .and_then(Value::as_str)
-            .map_or(CleanseSeverity::Error, map_severity);
-        let code = item
-            .get("rule")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        out.push(CleanseDiagnostic {
-            checker: input.checker.to_owned(),
-            file,
-            line,
-            column,
-            code,
-            severity,
-            message: sanitize_output_text(message),
-            suggestion: None,
-        });
-    }
-    out
-}
-
-fn parse_eslint_json(input: &DiagnosticParseInput<'_>) -> Vec<CleanseDiagnostic> {
-    let Ok(Value::Array(files)) = serde_json::from_str::<Value>(input.stdout.trim()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in files {
-        let file = entry
-            .get("filePath")
-            .and_then(Value::as_str)
-            .and_then(|raw| normalize_project_file(raw, input.project_root, input.checker_cwd));
-        let Some(messages) = entry.get("messages").and_then(Value::as_array) else {
-            continue;
-        };
-        for msg in messages {
-            let text = msg
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if text.is_empty() {
-                continue;
-            }
-            let severity = match msg.get("severity").and_then(Value::as_u64) {
-                Some(2) => CleanseSeverity::Error,
-                Some(1) => CleanseSeverity::Warning,
-                _ => CleanseSeverity::Info,
-            };
-            let line = msg
-                .get("line")
-                .and_then(Value::as_u64)
-                .and_then(|val| u32::try_from(val).ok());
-            let column = msg
-                .get("column")
-                .and_then(Value::as_u64)
-                .and_then(|val| u32::try_from(val).ok());
-            let code = msg
-                .get("ruleId")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            out.push(CleanseDiagnostic {
-                checker: input.checker.to_owned(),
-                file: file.clone(),
-                line,
-                column,
-                code,
-                severity,
-                message: sanitize_output_text(text),
-                suggestion: None,
-            });
-        }
-    }
-    out
-}
-
-fn parse_biome_json(input: &DiagnosticParseInput<'_>) -> Vec<CleanseDiagnostic> {
-    let Ok(value) = serde_json::from_str::<Value>(input.stdout.trim()) else {
-        return Vec::new();
-    };
-    let Some(items) = value.get("diagnostics").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let message = item
-            .get("description")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if message.is_empty() {
-            continue;
-        }
-        let file = item
-            .get("location")
-            .and_then(|loc| loc.get("path"))
-            .and_then(|path_obj| path_obj.get("file"))
-            .and_then(Value::as_str)
-            .and_then(|raw| normalize_project_file(raw, input.project_root, input.checker_cwd));
-        let severity = item
-            .get("severity")
-            .and_then(Value::as_str)
-            .map_or(CleanseSeverity::Error, map_severity);
-        let code = item
-            .get("category")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        out.push(CleanseDiagnostic {
-            checker: input.checker.to_owned(),
-            file,
-            line: None,
-            column: None,
-            code,
-            severity,
-            message: sanitize_output_text(message),
-            suggestion: None,
-        });
-    }
-    out
-}
-
-fn parse_shellcheck_json(input: &DiagnosticParseInput<'_>) -> Vec<CleanseDiagnostic> {
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(input.stdout.trim()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let message = item
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim();
-        if message.is_empty() {
-            continue;
-        }
-        let file = item
-            .get("file")
-            .and_then(Value::as_str)
-            .and_then(|raw| normalize_project_file(raw, input.project_root, input.checker_cwd));
-        let line = item
-            .get("line")
-            .and_then(Value::as_u64)
-            .and_then(|val| u32::try_from(val).ok());
-        let column = item
-            .get("column")
-            .and_then(Value::as_u64)
-            .and_then(|val| u32::try_from(val).ok());
-        let code = item
-            .get("code")
-            .and_then(Value::as_u64)
-            .map(|num| format!("SC{num}"));
-        let severity = item
-            .get("level")
-            .and_then(Value::as_str)
-            .map_or(CleanseSeverity::Warning, map_severity);
-        out.push(CleanseDiagnostic {
-            checker: input.checker.to_owned(),
-            file,
-            line,
-            column,
-            code,
-            severity,
-            message: sanitize_output_text(message),
-            suggestion: None,
-        });
-    }
-    out
-}
-
-fn parse_generic_lines(input: &DiagnosticParseInput<'_>) -> Vec<CleanseDiagnostic> {
-    static GENERIC_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(regex) = GENERIC_RE
-        .get_or_init(|| {
-            Regex::new(
-                r"^\s*([^\s:][^:\r\n]*):(\d+)(?::(\d+))?:\s*(?:(error|warning|warn|info|note)(?:\[([^\]]+)\])?:\s*)?(.+?)\s*$",
-            )
-            .ok()
-        })
-        .as_ref()
-    else {
-        return Vec::new();
-    };
-
-    let mut out = Vec::new();
-    for stream in [input.stdout, input.stderr] {
-        for raw_line in stream.lines() {
-            let Some(caps) = regex.captures(raw_line) else {
-                continue;
-            };
-            let raw_file = caps.get(1).map_or("", |matched| matched.as_str());
-            let Some(file) =
-                normalize_project_file(raw_file, input.project_root, input.checker_cwd)
-            else {
-                continue;
-            };
-            let line = caps
-                .get(2)
-                .and_then(|matched| matched.as_str().parse::<u32>().ok());
-            let column = caps
-                .get(3)
-                .and_then(|matched| matched.as_str().parse::<u32>().ok());
-            let severity = caps.get(4).map_or(CleanseSeverity::Error, |matched| {
-                map_severity(matched.as_str())
-            });
-            let code = caps.get(5).map(|matched| matched.as_str().to_owned());
-            let message = caps.get(6).map_or("", |matched| matched.as_str()).trim();
-            if message.is_empty() {
-                continue;
-            }
-            out.push(CleanseDiagnostic {
-                checker: input.checker.to_owned(),
-                file: Some(file),
-                line,
-                column,
-                code,
-                severity,
-                message: sanitize_output_text(message),
-                suggestion: None,
-            });
-        }
-    }
-    out
 }

@@ -9,9 +9,10 @@ mod context_contract;
 mod digest;
 mod evidence;
 mod graph;
+mod probe;
 mod slice_impact;
 mod survey_changes;
-mod verify_probe;
+mod verify;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -20,21 +21,26 @@ pub use bench_env::{
 };
 pub use context_contract::{CONTEXT_TOOL_ID, CONTRACT_TOOL_ID, ContextDeltaTool, ContractTool};
 pub use digest::{DIGEST_TOOL_ID, DigestTool};
-pub use evidence::{EvidenceLedger, RecordVerificationInput, VerificationEvidence};
+pub use evidence::{
+    EvidenceLedger, RecordVerificationInput, VerificationEvidence, VerificationEvidenceKind,
+};
 pub use graph::{
     ImportEdge, SourceFile, SourceGraph, SymbolDeclaration, SymbolKind, fit_budget_rows,
     scan_declarations,
 };
+use oms_contracts::ResourceHandleId;
 use oms_sdk::{RpcToolServer, Tool};
+pub use probe::{PROBE_TOOL_ID, ProbeTool};
 pub use slice_impact::{IMPACT_TOOL_ID, ImpactTool, SLICE_TOOL_ID, SliceTool};
 pub use survey_changes::{
     CHANGES_TOOL_ID, ChangesTool, SURVEY_TOOL_ID, SurveyTool, TrackedChangeRecord,
 };
-pub use verify_probe::{PROBE_TOOL_ID, ProbeTool, VERIFY_TOOL_ID, VerifyTool};
+pub use verify::{BrokeredCheckSpec, VERIFY_TOOL_ID, VerifyTool};
 
 use crate::{
-    caps::DEFAULT_ROOT_HANDLE,
-    confined_exec::{ConfinedExecPort, OmsConfinedExecutor},
+    caps::{BENCH_PROGRAM_HANDLE, DEFAULT_ROOT_HANDLE},
+    confined_exec::{ConfinedExecPort, OmsConfinedExecutor, ProgramAllowlist},
+    error::InsightError,
     limits::InsightLimits,
 };
 
@@ -51,6 +57,10 @@ pub struct InsightPackConfig {
     pub ledger: Option<Arc<EvidenceLedger>>,
     /// Optional custom [`ConfinedExecPort`]; defaults to [`OmsConfinedExecutor`].
     pub executor: Option<Arc<dyn ConfinedExecPort>>,
+    /// Host-controlled program-handle allowlist enforced by execution tools and [`OmsConfinedExecutor`].
+    pub program_allowlist: ProgramAllowlist,
+    /// Explicitly host-brokered verification checks permitted alongside discovered plans.
+    pub brokered_checks: Vec<BrokeredCheckSpec>,
 }
 
 impl InsightPackConfig {
@@ -62,6 +72,8 @@ impl InsightPackConfig {
             limits: InsightLimits::default(),
             ledger: None,
             executor: None,
+            program_allowlist: ProgramAllowlist::default(),
+            brokered_checks: Vec::new(),
         }
     }
 
@@ -88,6 +100,30 @@ impl InsightPackConfig {
         self.executor = Some(executor);
         self
     }
+
+    /// Override the host-controlled [`ProgramAllowlist`].
+    pub fn with_program_allowlist(mut self, allowlist: ProgramAllowlist) -> Self {
+        self.program_allowlist = allowlist;
+        self
+    }
+
+    /// Allowlist one direct non-interpreter benchmark/probe executable under [`BENCH_PROGRAM_HANDLE`].
+    pub fn allow_bench_executable(
+        mut self,
+        logical_name: impl Into<String>,
+        pinned_path: Option<PathBuf>,
+    ) -> Result<Self, InsightError> {
+        let handle = ResourceHandleId::new(BENCH_PROGRAM_HANDLE)?;
+        self.program_allowlist
+            .allow_direct_executable(handle, logical_name, pinned_path)?;
+        Ok(self)
+    }
+
+    /// Register an explicitly host-brokered verification check for [`VerifyTool`].
+    pub fn with_brokered_check(mut self, spec: BrokeredCheckSpec) -> Self {
+        self.brokered_checks.push(spec);
+        self
+    }
 }
 
 /// Complete 11-tool codebase insight bundle sharing an integrity-checked [`EvidenceLedger`].
@@ -107,15 +143,17 @@ pub struct InsightPack {
 }
 
 impl InsightPack {
-    /// Construct all 11 insight tools wired to a shared [`EvidenceLedger`] and confined executor.
+    /// Construct all 11 insight tools wired to a shared [`EvidenceLedger`], host-controlled
+    /// [`ProgramAllowlist`], and confined executor.
     pub fn new(config: InsightPackConfig) -> Self {
         let limits = config.limits.clamped();
         let ledger = config
             .ledger
             .unwrap_or_else(|| Arc::new(EvidenceLedger::new()));
-        let executor: Arc<dyn ConfinedExecPort> = config
-            .executor
-            .unwrap_or_else(|| Arc::new(OmsConfinedExecutor));
+        let allowlist = Arc::new(config.program_allowlist);
+        let executor: Arc<dyn ConfinedExecPort> = config.executor.unwrap_or_else(|| {
+            Arc::new(OmsConfinedExecutor::with_allowlist(Arc::clone(&allowlist)))
+        });
 
         let slice = Arc::new(SliceTool::new(config.default_root_handle.clone(), limits));
         let impact = Arc::new(ImpactTool::new(config.default_root_handle.clone(), limits));
@@ -125,6 +163,8 @@ impl InsightPack {
             limits,
             Arc::clone(&ledger),
             Arc::clone(&executor),
+            Arc::clone(&allowlist),
+            config.brokered_checks,
         ));
         let context_delta = Arc::new(ContextDeltaTool::new(
             config.default_root_handle.clone(),
@@ -134,7 +174,11 @@ impl InsightPack {
             config.default_root_handle.clone(),
             limits,
         ));
-        let probe = Arc::new(ProbeTool::new(limits, Arc::clone(&executor)));
+        let probe = Arc::new(ProbeTool::new(
+            limits,
+            Arc::clone(&executor),
+            Arc::clone(&allowlist),
+        ));
         let digest = Arc::new(DigestTool::new(config.default_root_handle.clone(), limits));
         let survey = Arc::new(SurveyTool::new(config.default_root_handle.clone(), limits));
         let changes = Arc::new(ChangesTool::new(
@@ -147,8 +191,14 @@ impl InsightPack {
             config.workspace_dir.clone(),
             limits,
             Arc::clone(&executor),
+            Arc::clone(&allowlist),
         ));
-        let environment = Arc::new(EnvironmentTool::new(config.workspace_dir, limits, executor));
+        let environment = Arc::new(EnvironmentTool::new(
+            config.workspace_dir,
+            limits,
+            executor,
+            allowlist,
+        ));
 
         Self {
             ledger,

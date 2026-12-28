@@ -6,18 +6,20 @@ use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use oms_contracts::{
-    CapabilityEpoch, HttpBrokerRequest, LeaseEpoch, PolicyEpoch, RedirectPolicy, SecretHandleId,
+    CapabilityEpoch, HttpBrokerRequest, LeaseEpoch, NetworkProtocol, PolicyEpoch, RedirectPolicy,
+    SecretHandleId,
 };
 use oms_sdk::{CancelSignal, HttpCredentialBroker};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    caps::JUDGE_SECRET_OPERATION,
     error::{
         InsightError, MAX_ERROR_DIAGNOSTIC_BYTES, bounded_usize_to_f64, estimate_tokens,
         sanitize_output_text, truncate_utf8_bytes,
@@ -77,9 +79,31 @@ pub struct JudgeScores {
     pub usage: JudgeUsage,
 }
 
+/// Declared endpoint- and credential-bound external egress authority required by a
+/// [`PassageJudgePort`] that transmits source code outside the local process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgeEgressAuthority {
+    /// Canonical HTTPS origin (`https://host` or `https://host:port`).
+    pub origin: String,
+    /// Required transport protocol (always [`NetworkProtocol::Https`]).
+    pub protocol: NetworkProtocol,
+    /// Required redirect policy (always [`RedirectPolicy::DenyAll`]).
+    pub redirect_policy: RedirectPolicy,
+    /// Optional opaque credential handle bound to [`Self::origin`].
+    pub secret_handle: Option<SecretHandleId>,
+    /// Required operation identifier on [`oms_contracts::CapabilitySpec::SecretUse`].
+    pub secret_operation: String,
+}
+
 /// Async port decoupling `jfind` semantic scoring from provider/network crates (`CS-29`).
 #[async_trait]
 pub trait PassageJudgePort: Send + Sync {
+    /// Declare any external network/credential egress authority required by this judge (`None`
+    /// for strictly offline local judges such as [`LexicalFallbackJudge`]).
+    fn egress_authority(&self) -> Option<JudgeEgressAuthority> {
+        None
+    }
+
     /// Score a shortlist of workspace filenames against `query`.
     async fn score_filenames(
         &self,
@@ -516,14 +540,30 @@ pub struct BrokeredHttpJudgeConfig {
     pub capability_epoch: CapabilityEpoch,
 }
 
+/// Build the canonical lowercase HTTPS origin (`https://host` or `https://host:port`) from a
+/// validated host and port, bracketing IPv6 literals and eliding default port `443`.
+pub fn canonical_https_origin(host: &str, port: u16) -> String {
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    if port == 443 {
+        format!("https://{formatted_host}")
+    } else {
+        format!("https://{formatted_host}:{port}")
+    }
+}
+
 /// External semantic judge adapter strictly routing through
-/// [`HttpCredentialBroker::execute_http_pinned`] with SSRF validation and
-/// [`RedirectPolicy::DenyAll`].
+/// [`HttpCredentialBroker::execute_http_pinned`] with SSRF validation, declared endpoint/secret
+/// egress authority, cancellable DNS/HTTP operations, and [`RedirectPolicy::DenyAll`].
 pub struct BrokeredHttpJudge {
     broker: Arc<dyn HttpCredentialBroker>,
     dns_resolver: Arc<dyn JudgeDnsResolver>,
     host: String,
     port: u16,
+    origin: String,
     config: BrokeredHttpJudgeConfig,
 }
 
@@ -545,17 +585,52 @@ impl BrokeredHttpJudge {
         dns_resolver: Arc<dyn JudgeDnsResolver>,
     ) -> Result<Self, InsightError> {
         let (host, port) = validate_judge_endpoint_url(&config.endpoint_url)?;
+        let origin = canonical_https_origin(&host, port);
         Ok(Self {
             broker,
             dns_resolver,
             host,
             port,
+            origin,
             config,
         })
     }
 
-    async fn resolve_and_validate_addrs(&self) -> Result<Vec<SocketAddr>, InsightError> {
-        let resolved = self.dns_resolver.resolve(&self.host, self.port).await?;
+    /// Return the canonical HTTPS origin (`https://host[:port]`) bound to this judge endpoint.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    async fn resolve_and_validate_addrs(
+        &self,
+        cancel: &mut CancelSignal,
+    ) -> Result<Vec<SocketAddr>, InsightError> {
+        if cancel.is_cancelled() {
+            return Err(InsightError::Cancelled {
+                context: "brokered judge DNS resolution".to_owned(),
+            });
+        }
+        let timeout_ms = self.config.timeout_ms.clamp(500, 60_000);
+        let timeout = Duration::from_millis(timeout_ms);
+        let resolved = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(InsightError::Cancelled {
+                    context: "brokered judge DNS resolution".to_owned(),
+                });
+            }
+            lookup = tokio::time::timeout(timeout, self.dns_resolver.resolve(&self.host, self.port)) => {
+                match lookup {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(InsightError::TimedOut {
+                            context: format!("brokered judge DNS resolution for `{}`", self.host),
+                            timeout_ms,
+                        });
+                    }
+                }
+            }
+        };
         if resolved.is_empty() {
             return Err(InsightError::capability_denied(format!(
                 "SSRF fail-closed: DNS returned zero addresses for `{}`",
@@ -586,49 +661,73 @@ impl BrokeredHttpJudge {
     async fn post_scoring_payload(
         &self,
         payload: &Value,
-        cancel: CancelSignal,
+        mut cancel: CancelSignal,
     ) -> Result<JudgeScores, InsightError> {
         if cancel.is_cancelled() {
             return Err(InsightError::Cancelled {
                 context: "brokered judge HTTP request".to_owned(),
             });
         }
-        let pinned_addrs = self.resolve_and_validate_addrs().await?;
+        let pinned_addrs = self.resolve_and_validate_addrs(&mut cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(InsightError::Cancelled {
+                context: "brokered judge HTTP request".to_owned(),
+            });
+        }
         let body = serde_json::to_vec(payload)
             .map_err(|error| InsightError::io("serializing judge request", &error))?;
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_owned(), "application/json".to_owned());
 
+        let timeout_ms = self.config.timeout_ms.clamp(500, 60_000);
+        let timeout = Duration::from_millis(timeout_ms);
+        let request = HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: self.config.endpoint_url.clone(),
+            headers,
+            body,
+            secret_handle: self.config.secret_handle.clone(),
+            credential_header: self
+                .config
+                .secret_handle
+                .as_ref()
+                .map(|_| "authorization".to_owned()),
+            credential_prefix: self
+                .config
+                .secret_handle
+                .as_ref()
+                .map(|_| "Bearer ".to_owned()),
+            credential_scope: None,
+            redirect_policy: RedirectPolicy::DenyAll,
+            timeout_ms,
+            lease_epoch: self.config.lease_epoch,
+            policy_epoch: self.config.policy_epoch,
+            capability_epoch: self.config.capability_epoch,
+        };
+
         let started = Instant::now();
-        let response = self
-            .broker
-            .execute_http_pinned(
-                HttpBrokerRequest {
-                    method: "POST".to_owned(),
-                    url: self.config.endpoint_url.clone(),
-                    headers,
-                    body,
-                    secret_handle: self.config.secret_handle.clone(),
-                    credential_header: self
-                        .config
-                        .secret_handle
-                        .as_ref()
-                        .map(|_| "authorization".to_owned()),
-                    credential_prefix: self
-                        .config
-                        .secret_handle
-                        .as_ref()
-                        .map(|_| "Bearer ".to_owned()),
-                    credential_scope: None,
-                    redirect_policy: RedirectPolicy::DenyAll,
-                    timeout_ms: self.config.timeout_ms.clamp(500, 60_000),
-                    lease_epoch: self.config.lease_epoch,
-                    policy_epoch: self.config.policy_epoch,
-                    capability_epoch: self.config.capability_epoch,
-                },
-                &pinned_addrs,
-            )
-            .await?;
+        let response = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(InsightError::Cancelled {
+                    context: "brokered judge HTTP request".to_owned(),
+                });
+            }
+            outcome = tokio::time::timeout(
+                timeout,
+                self.broker.execute_http_pinned(request, &pinned_addrs),
+            ) => {
+                match outcome {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(InsightError::TimedOut {
+                            context: format!("brokered judge HTTP request to `{}`", self.host),
+                            timeout_ms,
+                        });
+                    }
+                }
+            }
+        };
 
         if response.body.len() > MAX_JUDGE_RESPONSE_BYTES {
             return Err(InsightError::LimitExceeded {
@@ -678,6 +777,16 @@ impl BrokeredHttpJudge {
 
 #[async_trait]
 impl PassageJudgePort for BrokeredHttpJudge {
+    fn egress_authority(&self) -> Option<JudgeEgressAuthority> {
+        Some(JudgeEgressAuthority {
+            origin: self.origin.clone(),
+            protocol: NetworkProtocol::Https,
+            redirect_policy: RedirectPolicy::DenyAll,
+            secret_handle: self.config.secret_handle.clone(),
+            secret_operation: JUDGE_SECRET_OPERATION.to_owned(),
+        })
+    }
+
     async fn score_filenames(
         &self,
         query: &str,

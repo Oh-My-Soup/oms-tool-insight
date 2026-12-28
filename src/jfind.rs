@@ -6,9 +6,10 @@ mod lexical;
 mod tool;
 
 pub use judge::{
-    BrokeredHttpJudge, BrokeredHttpJudgeConfig, JudgeDnsResolver, JudgeFilenameCandidate,
-    JudgeScores, JudgeSketchCard, JudgeUsage, LexicalFallbackJudge, PassageJudgePort,
-    StaticJudgeDnsResolver, TokioJudgeDnsResolver, is_forbidden_ip, validate_judge_endpoint_url,
+    BrokeredHttpJudge, BrokeredHttpJudgeConfig, JudgeDnsResolver, JudgeEgressAuthority,
+    JudgeFilenameCandidate, JudgeScores, JudgeSketchCard, JudgeUsage, LexicalFallbackJudge,
+    PassageJudgePort, StaticJudgeDnsResolver, TokioJudgeDnsResolver, canonical_https_origin,
+    is_forbidden_ip, validate_judge_endpoint_url,
 };
 pub use lexical::{HeatRange, LexicalPriorRanker, Passage, RankedFile};
 pub use tool::{

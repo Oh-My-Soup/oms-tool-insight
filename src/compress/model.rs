@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::{InsightError, bounded_usize_to_f64, estimate_tokens},
     limits::{MAX_COMPRESS_DOCUMENT_BYTES, MAX_COMPRESS_LOSSES},
+    workspace_fs::sha256_hex,
 };
 
 /// One piece of source content knowingly omitted from a compressed draft.
@@ -137,8 +138,11 @@ pub enum CompressStatus {
 pub struct CompressRound {
     /// 1-based submission round number.
     pub round: u32,
-    /// Complete compressed draft text for this round.
+    /// Exact compressed draft text reviewed and eligible for approval (never mutated post-review).
     pub text: String,
+    /// Lowercase hex SHA-256 digest of the exact UTF-8 bytes of [`Self::text`].
+    #[serde(default)]
+    pub output_digest: String,
     /// Declared [`LossManifest`] submitted alongside [`Self::text`].
     pub losses: LossManifest,
     /// Measured size reduction relative to the source document.
@@ -155,9 +159,9 @@ pub struct CompressRound {
 /// Fail-closed state machine enforcing the two-step `rewrite -> review -> approve` protocol.
 ///
 /// A draft can NEVER be approved before [`Self::mark_reviewed`] records that the draft, its
-/// measured metrics, and its [`LossManifest`] were presented for an independent review turn.
-/// Submitting a new draft always clears any prior approval so an approved draft cannot be silently
-/// replaced.
+/// measured metrics, its exact [`CompressRound::output_digest`], and its [`LossManifest`] were
+/// presented for an independent review turn. Submitting a new draft always clears any prior
+/// approval so an approved draft cannot be silently replaced.
 #[derive(Debug, Clone)]
 pub struct CompressProtocolLedger {
     source_words: usize,
@@ -165,6 +169,7 @@ pub struct CompressProtocolLedger {
     rounds: Vec<CompressRound>,
     reviewed_round: u32,
     approved: bool,
+    approved_digest: Option<String>,
     verdict: Option<String>,
 }
 
@@ -190,11 +195,13 @@ impl CompressProtocolLedger {
             rounds: Vec::new(),
             reviewed_round: 0,
             approved: false,
+            approved_digest: None,
             verdict: None,
         })
     }
 
-    /// Record a new draft submission and its [`LossManifest`], clearing any prior approval.
+    /// Record a new draft submission and its [`LossManifest`], binding its exact byte digest and
+    /// clearing any prior approval.
     pub fn submit_draft(
         &mut self,
         text: String,
@@ -219,11 +226,14 @@ impl CompressProtocolLedger {
             .and_then(|count| count.checked_add(1))
             .ok_or_else(|| InsightError::protocol_violation("compress round counter overflow"))?;
         let metrics = CompressMetrics::measure(self.source_words, self.source_tokens, &text);
+        let output_digest = sha256_hex(text.as_bytes());
         self.approved = false;
+        self.approved_digest = None;
         self.verdict = None;
         self.rounds.push(CompressRound {
             round: round_number,
             text,
+            output_digest,
             losses: validated_losses,
             metrics,
             reviewed: false,
@@ -245,10 +255,11 @@ impl CompressProtocolLedger {
         }
     }
 
-    /// Accept the latest draft with a non-empty `verdict`.
+    /// Accept the latest reviewed draft with a non-empty `verdict`, binding approval strictly to
+    /// the exact reviewed output byte digest.
     ///
-    /// Fails closed with [`InsightError::ProtocolViolation`] if no draft exists or if the latest
-    /// draft has not yet passed through a review turn.
+    /// Fails closed with [`InsightError::ProtocolViolation`] if no draft exists, if the latest
+    /// draft has not yet passed through a review turn, or if its byte digest does not match.
     pub fn approve(&mut self, verdict: String) -> Result<&CompressRound, InsightError> {
         if verdict.trim().is_empty() {
             return Err(InsightError::invalid_argument(
@@ -256,17 +267,27 @@ impl CompressProtocolLedger {
                 "approval verdict must be non-empty",
             ));
         }
-        let latest_round = self
+        let (latest_round, bound_digest) = self
             .rounds
             .last()
-            .map(|item| item.round)
-            .ok_or_else(|| InsightError::protocol_violation("cannot approve before rewrite"))?;
+            .map(|item| (item.round, item.output_digest.clone(), item.text.as_bytes()))
+            .ok_or_else(|| InsightError::protocol_violation("cannot approve before rewrite"))
+            .and_then(|(round, digest, bytes)| {
+                let actual = sha256_hex(bytes);
+                if digest != actual {
+                    return Err(InsightError::protocol_violation(
+                        "reviewed draft digest mismatch before approval",
+                    ));
+                }
+                Ok((round, digest))
+            })?;
         if latest_round > self.reviewed_round {
             return Err(InsightError::protocol_violation(format!(
                 "draft round {latest_round} must be reviewed before approval"
             )));
         }
         self.approved = true;
+        self.approved_digest = Some(bound_digest);
         self.verdict = Some(verdict.clone());
         if let Some(last) = self.rounds.last_mut() {
             last.approved = true;
@@ -275,6 +296,41 @@ impl CompressProtocolLedger {
         self.rounds
             .last()
             .ok_or_else(|| InsightError::protocol_violation("approved round missing"))
+    }
+
+    /// Return the exact approved output bytes and bound SHA-256 digest iff the latest round is
+    /// approved and its bytes match the bound digest verbatim.
+    pub fn approved_output(&self) -> Result<Option<(&str, &str)>, InsightError> {
+        if !self.approved {
+            return Ok(None);
+        }
+        let Some(bound_digest) = self.approved_digest.as_deref() else {
+            return Err(InsightError::protocol_violation(
+                "approved state missing bound output digest",
+            ));
+        };
+        let Some(last) = self.rounds.last() else {
+            return Err(InsightError::protocol_violation(
+                "approved state missing latest round",
+            ));
+        };
+        if !last.approved || last.output_digest != bound_digest {
+            return Err(InsightError::protocol_violation(
+                "latest round does not match approved output digest",
+            ));
+        }
+        let observed = sha256_hex(last.text.as_bytes());
+        if observed != bound_digest {
+            return Err(InsightError::protocol_violation(
+                "approved draft bytes diverged from bound output digest",
+            ));
+        }
+        Ok(Some((last.text.as_str(), bound_digest)))
+    }
+
+    /// Return the bound SHA-256 digest of the approved output bytes, if approved.
+    pub fn approved_digest(&self) -> Option<&str> {
+        self.approved_digest.as_deref()
     }
 
     /// Return the newest submitted round, if any.

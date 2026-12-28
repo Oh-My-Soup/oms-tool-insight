@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oms_contracts::{RelativeResourcePath, ResourceHandleId, ToolInvocation};
-use oms_sdk::{EpochSnapshot, HostFsWriteRequest, ToolExecutionContext};
+use oms_sdk::{EpochSnapshot, HostFsWriteRequest, SdkError, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -124,13 +124,19 @@ pub struct CompressRequest {
 pub struct CompressOutcome {
     /// Source file path.
     pub source_path: String,
+    /// Lowercase hex SHA-256 digest of the exact raw source file bytes observed before compression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_digest: Option<String>,
     /// Terminal compression status.
     pub status: CompressStatus,
     /// Complete chronological list of submitted rounds.
     pub rounds: Vec<CompressRound>,
-    /// Final approved draft text when `status == CompressStatus::Approved`.
+    /// Exact approved draft text when `status == CompressStatus::Approved`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_text: Option<String>,
+    /// Lowercase hex SHA-256 digest bound to the exact approved output bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_digest: Option<String>,
     /// Destination path written via `HostCapProxy::fs_write` (ONLY set on approval).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_path: Option<String>,
@@ -172,9 +178,11 @@ impl CompressWorkflow {
         if ctx.cancel.is_cancelled() {
             return Ok(CompressOutcome {
                 source_path: request.source_path.as_str().to_owned(),
+                source_digest: None,
                 status: CompressStatus::Cancelled,
                 rounds: Vec::new(),
                 approved_text: None,
+                approved_digest: None,
                 written_path: None,
                 bytes_written: 0,
                 verdict: None,
@@ -198,13 +206,16 @@ impl CompressWorkflow {
         let loaded = reader
             .read_utf8_file(&request.source_path, MAX_COMPRESS_DOCUMENT_BYTES)
             .await?;
+        let initial_source_raw_digest = loaded.raw_digest.clone();
+        let initial_source_digest = loaded.digest.clone();
+        let initial_source_bytes = loaded.byte_size;
         let mut ledger = CompressProtocolLedger::new(&loaded.text)?;
         let nonce_hash = sha256_hex(
             format!(
                 "{}:{}:{}",
                 invocation.logical_call_id.as_u64(),
                 request.source_path.as_str(),
-                loaded.digest
+                initial_source_raw_digest
             )
             .as_bytes(),
         );
@@ -237,9 +248,11 @@ impl CompressWorkflow {
             ReviewerAction::Stall { .. } => {
                 return Ok(CompressOutcome {
                     source_path: request.source_path.as_str().to_owned(),
+                    source_digest: Some(initial_source_raw_digest),
                     status: CompressStatus::Stalled,
                     rounds: ledger.rounds().to_vec(),
                     approved_text: None,
+                    approved_digest: None,
                     written_path: None,
                     bytes_written: 0,
                     verdict: None,
@@ -252,9 +265,11 @@ impl CompressWorkflow {
             if ctx.cancel.is_cancelled() {
                 return Ok(CompressOutcome {
                     source_path: request.source_path.as_str().to_owned(),
+                    source_digest: Some(initial_source_raw_digest),
                     status: CompressStatus::Cancelled,
                     rounds: ledger.rounds().to_vec(),
                     approved_text: None,
+                    approved_digest: None,
                     written_path: None,
                     bytes_written: 0,
                     verdict: None,
@@ -310,26 +325,80 @@ impl CompressWorkflow {
         let mut written_path = None;
         let mut bytes_written = 0u64;
         let mut approved_text = None;
+        let mut approved_digest = None;
 
-        // STRICT INVARIANT: Persist ONLY when explicitly approved, strictly via HostCapProxy::fs_write.
+        // STRICT INVARIANTS:
+        // 1. Persist ONLY when explicitly approved, strictly via HostCapProxy::fs_write.
+        // 2. Write the EXACT reviewed and approved bytes verbatim (zero post-review mutation).
+        // 3. Enforce source digest compare-and-swap (CAS) before publishing so concurrent edits
+        //    or growth on the source file fail closed without overwriting.
         if status == CompressStatus::Approved {
-            if let Some(final_round) = ledger.latest() {
-                let mut payload = final_round.text.clone();
-                if !payload.ends_with('\n') {
-                    payload.push('\n');
+            if let Some((exact_text, bound_digest)) = ledger.approved_output()? {
+                let exact_bytes = exact_text.as_bytes().to_vec();
+                if sha256_hex(&exact_bytes) != bound_digest {
+                    return Err(InsightError::protocol_violation(
+                        "output payload bytes diverged from approved digest prior to write",
+                    ));
                 }
-                approved_text = Some(payload.clone());
+                approved_text = Some(exact_text.to_owned());
+                approved_digest = Some(bound_digest.to_owned());
 
                 if let Some(dest_path) = &request.output_path {
-                    let byte_len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+                    if ctx.cancel.is_cancelled() {
+                        return Ok(CompressOutcome {
+                            source_path: request.source_path.as_str().to_owned(),
+                            source_digest: Some(initial_source_raw_digest),
+                            status: CompressStatus::Cancelled,
+                            rounds: ledger.rounds().to_vec(),
+                            approved_text: None,
+                            approved_digest: None,
+                            written_path: None,
+                            bytes_written: 0,
+                            verdict: None,
+                        });
+                    }
+                    if dest_path == &request.source_path && !request.overwrite {
+                        return Err(InsightError::invalid_argument(
+                            "overwrite",
+                            "in-place compression requires `overwrite: true`",
+                        ));
+                    }
+                    let byte_len = u64::try_from(exact_bytes.len()).unwrap_or(u64::MAX);
                     require_fs_write(invocation, &request.root_handle, dest_path, byte_len)?;
+
+                    // Source compare-and-swap before publication.
+                    let current_source = reader
+                        .read_utf8_file(&request.source_path, MAX_COMPRESS_DOCUMENT_BYTES)
+                        .await
+                        .map_err(|error| match error {
+                            SdkError::CapabilityDenied(_)
+                            | SdkError::Cancelled(_)
+                            | SdkError::StaleEpoch(_)
+                            | SdkError::FenceConflict(_) => InsightError::Sdk(error),
+                            other => InsightError::Sdk(SdkError::FenceConflict(format!(
+                                "source CAS re-read failed for `{}` before publication: {other}",
+                                request.source_path.as_str()
+                            ))),
+                        })?;
+                    if current_source.raw_digest != initial_source_raw_digest
+                        || current_source.digest != initial_source_digest
+                        || current_source.byte_size != initial_source_bytes
+                    {
+                        return Err(InsightError::Sdk(SdkError::FenceConflict(format!(
+                            "source `{}` changed during compression review (expected digest {}, observed {}); refusing to publish",
+                            request.source_path.as_str(),
+                            initial_source_raw_digest,
+                            current_source.raw_digest
+                        ))));
+                    }
+
                     let epochs = EpochSnapshot::from_invocation(invocation);
                     let write_resp = ctx
                         .host_caps
                         .fs_write(HostFsWriteRequest {
                             root_handle: request.root_handle.clone(),
                             relative_path: dest_path.clone(),
-                            content: payload.into_bytes(),
+                            content: exact_bytes,
                             create_parents: false,
                             overwrite: request.overwrite,
                             lease_epoch: epochs.lease_epoch,
@@ -337,6 +406,15 @@ impl CompressWorkflow {
                             capability_epoch: epochs.capability_epoch,
                         })
                         .await?;
+                    if write_resp.bytes_written != byte_len {
+                        return Err(InsightError::Io {
+                            context: format!("writing compressed output `{}`", dest_path.as_str()),
+                            detail: format!(
+                                "short write reported: expected {byte_len} bytes, wrote {} bytes",
+                                write_resp.bytes_written
+                            ),
+                        });
+                    }
                     bytes_written = write_resp.bytes_written;
                     written_path = Some(dest_path.as_str().to_owned());
                 }
@@ -345,9 +423,11 @@ impl CompressWorkflow {
 
         Ok(CompressOutcome {
             source_path: request.source_path.as_str().to_owned(),
+            source_digest: Some(initial_source_raw_digest),
             status,
             rounds: ledger.rounds().to_vec(),
             approved_text,
+            approved_digest,
             written_path,
             bytes_written,
             verdict: ledger.verdict().map(ToOwned::to_owned),

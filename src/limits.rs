@@ -110,6 +110,33 @@ pub const DEFAULT_CAPTURE_BYTES: usize = 256 * 1024;
 /// Hard maximum bytes captured across stdout and stderr for confined subprocesses (2 MiB).
 pub const HARD_MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Finite open-file ceiling (`RLIMIT_NOFILE`) for single-process confined commands.
+pub const CONFINED_SINGLE_MAX_OPEN_FILES: u64 = 64;
+
+/// Finite open-file ceiling (`RLIMIT_NOFILE`) for subprocess-capable confined checkers.
+pub const CONFINED_SUBPROCESS_MAX_OPEN_FILES: u64 = 256;
+
+/// Finite file-size ceiling (`RLIMIT_FSIZE`) for single-process confined commands (16 MiB).
+pub const CONFINED_SINGLE_MAX_FILE_SIZE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Finite file-size ceiling (`RLIMIT_FSIZE`) for subprocess-capable confined checkers (64 MiB).
+pub const CONFINED_SUBPROCESS_MAX_FILE_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Finite virtual address-space ceiling (`RLIMIT_AS`) for single-process confined commands (512 MiB).
+pub const CONFINED_SINGLE_MAX_ADDRESS_SPACE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Finite virtual address-space ceiling (`RLIMIT_AS`) for subprocess-capable checkers (2 GiB).
+pub const CONFINED_SUBPROCESS_MAX_ADDRESS_SPACE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Finite process/thread ceiling (`RLIMIT_NPROC` / Job active processes) for single-process runs.
+pub const CONFINED_SINGLE_MAX_PROCESSES: u64 = 16;
+
+/// Finite process/thread ceiling (`RLIMIT_NPROC` / Job active processes) for subprocess checkers.
+pub const CONFINED_SUBPROCESS_MAX_PROCESSES: u64 = 128;
+
+/// Hard upper bound on cumulative CPU time (`RLIMIT_CPU`) for subprocess checkers (600 seconds).
+pub const HARD_MAX_SUBPROCESS_CPU_SECONDS: u64 = 600;
+
 /// Tunable resource limits clamped strictly to crate hard caps (`CS-37`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InsightLimits {

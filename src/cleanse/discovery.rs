@@ -10,16 +10,15 @@ use std::{
     sync::Arc,
 };
 
-use oms_contracts::RelativeResourcePath;
+use oms_contracts::{RelativeResourcePath, ResourceHandleId};
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, WorkspaceBoundary};
 use oms_sdk::CancelSignal;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    caps::CHECKER_PROGRAM_HANDLE,
     cleanse::parser::{CleanseDiagnostic, DiagnosticParseInput, DiagnosticParser, ParserKind},
-    confined_exec::{
-        ConfinedCommandRequest, ConfinedExecPort, resolve_executable_outside_workspace,
-    },
+    confined_exec::{ConfinedCommandRequest, ConfinedExecPort, ProgramAllowlist},
     error::InsightError,
     limits::InsightLimits,
     workspace_fs::ConfinedRootReader,
@@ -55,7 +54,22 @@ pub struct CheckerPlan {
     pub mutates: bool,
 }
 
-/// Outcome of running a single discovered checker.
+/// Terminal execution state of a single checker subprocess.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckerExecutionState {
+    /// Subprocess ran to exit or signal termination (`exit_code` records the status).
+    #[default]
+    Exited,
+    /// Subprocess exceeded its wall-clock deadline and was terminated.
+    TimedOut,
+    /// Subprocess stopped due to cooperative cancellation.
+    Cancelled,
+}
+
+/// Outcome of running a single discovered checker, preserving execution integrity state
+/// (`exit_code`, `execution_state`, `truncated`, `parse_incomplete`) so failures never
+/// collapse into a false `Clean` verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanseCheckResult {
     /// Checker identifier.
@@ -70,10 +84,43 @@ pub struct CleanseCheckResult {
     pub command: String,
     /// Process exit code (`None` on timeout/cancellation/signal).
     pub exit_code: Option<i32>,
+    /// Terminal execution state distinguishing normal exit, timeout, and cancellation.
+    #[serde(default)]
+    pub execution_state: CheckerExecutionState,
+    /// `true` when checker output exceeded the capture ceiling.
+    #[serde(default)]
+    pub truncated: bool,
+    /// `true` when structured diagnostic parsing was incomplete or diagnostics were capped.
+    #[serde(default)]
+    pub parse_incomplete: bool,
+    /// Optional reason why execution or parsing was incomplete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
     /// Normalized diagnostics parsed from checker output.
     pub diagnostics: Vec<CleanseDiagnostic>,
     /// Wall-clock duration in milliseconds.
     pub duration_ms: u64,
+}
+
+impl CleanseCheckResult {
+    /// Return `true` iff this checker timed out.
+    pub const fn timed_out(&self) -> bool {
+        matches!(self.execution_state, CheckerExecutionState::TimedOut)
+    }
+
+    /// Return `true` iff this checker stopped due to cooperative cancellation.
+    pub const fn cancelled(&self) -> bool {
+        matches!(self.execution_state, CheckerExecutionState::Cancelled)
+    }
+
+    /// Return `true` iff this checker exited cleanly with status `0` without timeout,
+    /// cancellation, output truncation, or parser incompleteness.
+    pub const fn is_complete_clean_exit(&self) -> bool {
+        matches!(self.execution_state, CheckerExecutionState::Exited)
+            && matches!(self.exit_code, Some(0))
+            && !self.truncated
+            && !self.parse_incomplete
+    }
 }
 
 /// Checker discovered in the project but skipped because its executable was unavailable.
@@ -96,6 +143,29 @@ pub struct CleanseDiagnosticReport {
     pub diagnostics: Vec<CleanseDiagnostic>,
     /// Checkers omitted because their binaries were unavailable.
     pub skipped: Vec<SkippedCheck>,
+    /// Execution or parser incompleteness reasons preventing a `Clean` verdict.
+    #[serde(default)]
+    pub incomplete_reasons: Vec<String>,
+}
+
+impl CleanseDiagnosticReport {
+    /// Return `true` when any executed checker reported cooperative cancellation.
+    pub fn any_cancelled(&self) -> bool {
+        self.checks.iter().any(CleanseCheckResult::cancelled)
+    }
+
+    /// Return `true` iff at least one required checker executed, every checker exited cleanly
+    /// with status `0` without timeout/cancellation/truncation/parser incompleteness, no
+    /// report-level incompleteness reasons exist, and zero diagnostics remain.
+    pub fn is_verified_clean(&self) -> bool {
+        !self.checks.is_empty()
+            && self.diagnostics.is_empty()
+            && self.incomplete_reasons.is_empty()
+            && self
+                .checks
+                .iter()
+                .all(CleanseCheckResult::is_complete_clean_exit)
+    }
 }
 
 /// Confined project checker discovery and runner.
@@ -104,11 +174,12 @@ pub struct CheckerDiscovery {
     project_root: PathBuf,
     limits: InsightLimits,
     executor: Arc<dyn ConfinedExecPort>,
+    allowlist: Arc<ProgramAllowlist>,
 }
 
 impl CheckerDiscovery {
     /// Create a [`CheckerDiscovery`] scoped to `project_root` using `executor` under
-    /// `oms-confinement`.
+    /// `oms-confinement` and the default host-controlled checker [`ProgramAllowlist`].
     pub fn new(
         project_root: impl Into<PathBuf>,
         limits: InsightLimits,
@@ -118,7 +189,14 @@ impl CheckerDiscovery {
             project_root: project_root.into(),
             limits: limits.clamped(),
             executor,
+            allowlist: Arc::new(ProgramAllowlist::default()),
         }
+    }
+
+    /// Override the host-controlled [`ProgramAllowlist`] used for checker discovery and execution.
+    pub fn with_allowlist(mut self, allowlist: Arc<ProgramAllowlist>) -> Self {
+        self.allowlist = allowlist;
+        self
     }
 
     /// Inspect `project_root` through a handle-confined [`oms_platform_fs_safe::ConfinedRoot`]
@@ -299,8 +377,9 @@ impl CheckerDiscovery {
         Ok((plans, skipped))
     }
 
-    /// Execute `plans` strictly through [`ConfinedExecPort`] (`oms-confinement`) and return the
-    /// normalized, deduplicated [`CleanseDiagnosticReport`].
+    /// Execute `plans` strictly through [`ConfinedExecPort`] (`oms-confinement`) and the
+    /// host-controlled [`ProgramAllowlist`], preserving every timeout, cancellation, truncation,
+    /// non-zero exit, and parser-incompleteness signal in the returned [`CleanseDiagnosticReport`].
     pub async fn run_plans(
         &self,
         plans: &[CheckerPlan],
@@ -310,12 +389,14 @@ impl CheckerDiscovery {
     ) -> Result<CleanseDiagnosticReport, InsightError> {
         let mut checks = Vec::with_capacity(plans.len());
         let mut all_diagnostics = Vec::new();
+        let mut incomplete_reasons = Vec::new();
 
         let boundary = WorkspaceBoundary::new(&self.project_root)?;
         let confined_root = ConfinedRoot::open(&self.project_root)?;
+        let checker_handle = ResourceHandleId::new(CHECKER_PROGRAM_HANDLE)?;
 
         // Execute mutating checkers sequentially first so non-mutating checkers observe settled files.
-        for is_mutating_pass in [true, false] {
+        'passes: for is_mutating_pass in [true, false] {
             for plan in plans.iter().filter(|item| item.mutates == is_mutating_pass) {
                 if cancel.is_cancelled() {
                     return Err(InsightError::Cancelled {
@@ -324,18 +405,25 @@ impl CheckerDiscovery {
                 }
                 let checker_cwd =
                     resolve_confined_checker_cwd(&boundary, &confined_root, &plan.relative_cwd)?;
+                let _allowed = self.allowlist.authorize_request(
+                    &checker_handle,
+                    &plan.executable,
+                    &plan.args,
+                    &self.project_root,
+                )?;
                 let mut req = ConfinedCommandRequest::new(
                     plan.executable.clone(),
                     plan.args.clone(),
                     checker_cwd.clone(),
                     authorization_domain_id,
-                );
+                )
+                .with_program_handle(checker_handle.clone());
                 req.allow_subprocess = true;
                 req.timeout = self.limits.command_timeout;
                 req.max_capture_bytes = self.limits.max_capture_bytes;
 
                 let outcome = self.executor.execute(req, cancel.clone()).await?;
-                let parsed = DiagnosticParser::parse(
+                let parse_outcome = DiagnosticParser::parse_checked(
                     plan.parser,
                     &DiagnosticParseInput {
                         checker: &plan.id,
@@ -345,8 +433,46 @@ impl CheckerDiscovery {
                         stderr: &outcome.stderr,
                     },
                 );
-                all_diagnostics.extend(parsed.iter().cloned());
+
+                let mut reasons = Vec::new();
+                if outcome.timed_out {
+                    reasons.push("timed out".to_owned());
+                }
+                if outcome.cancelled {
+                    reasons.push("cancelled".to_owned());
+                }
+                if outcome.truncated {
+                    reasons.push("output truncated".to_owned());
+                }
+                if parse_outcome.incomplete {
+                    reasons.push(
+                        parse_outcome
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "parser incomplete".to_owned()),
+                    );
+                }
+                if !outcome.timed_out && !outcome.cancelled && outcome.exit_code != Some(0) {
+                    match outcome.exit_code {
+                        Some(code) => reasons.push(format!("exited with status {code}")),
+                        None => reasons.push("terminated by signal".to_owned()),
+                    }
+                }
+                let incomplete_reason = (!reasons.is_empty()).then(|| reasons.join("; "));
+                if let Some(ref detail) = incomplete_reason {
+                    incomplete_reasons.push(format!("{}: {detail}", plan.id));
+                }
+
+                let execution_state = if outcome.cancelled {
+                    CheckerExecutionState::Cancelled
+                } else if outcome.timed_out {
+                    CheckerExecutionState::TimedOut
+                } else {
+                    CheckerExecutionState::Exited
+                };
+                all_diagnostics.extend(parse_outcome.diagnostics.iter().cloned());
                 let command = format!("{} {}", plan.executable, plan.args.join(" "));
+                let was_cancelled = outcome.cancelled;
                 checks.push(CleanseCheckResult {
                     id: plan.id.clone(),
                     label: plan.label.clone(),
@@ -354,17 +480,28 @@ impl CheckerDiscovery {
                     cwd: plan.relative_cwd.clone(),
                     command,
                     exit_code: outcome.exit_code,
-                    diagnostics: parsed,
+                    execution_state,
+                    truncated: outcome.truncated,
+                    parse_incomplete: parse_outcome.incomplete,
+                    incomplete_reason,
+                    diagnostics: parse_outcome.diagnostics,
                     duration_ms: outcome.duration_ms,
                 });
+                if was_cancelled {
+                    break 'passes;
+                }
             }
         }
 
-        let diagnostics = DiagnosticParser::deduplicate(all_diagnostics);
+        let (diagnostics, cap_hit) = DiagnosticParser::deduplicate_checked(all_diagnostics);
+        if cap_hit {
+            incomplete_reasons.push("aggregated diagnostics exceeded hard cap".to_owned());
+        }
         Ok(CleanseDiagnosticReport {
             checks,
             diagnostics,
             skipped,
+            incomplete_reasons,
         })
     }
 
@@ -374,7 +511,15 @@ impl CheckerDiscovery {
         skipped: &mut Vec<SkippedCheck>,
         spec: CandidateSpec<'_>,
     ) {
-        match resolve_executable_outside_workspace(spec.binary, &self.project_root) {
+        let Ok(checker_handle) = ResourceHandleId::new(CHECKER_PROGRAM_HANDLE) else {
+            return;
+        };
+        match self.allowlist.resolve_for_handle(
+            &checker_handle,
+            spec.binary,
+            &spec.args,
+            &self.project_root,
+        ) {
             Ok((resolved, _search_path)) => {
                 plans.push(CheckerPlan {
                     id: spec.id.to_owned(),

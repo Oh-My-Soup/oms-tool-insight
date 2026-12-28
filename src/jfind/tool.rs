@@ -14,10 +14,11 @@ use serde_json::json;
 
 use crate::{
     caps::{
-        DEFAULT_ROOT_HANDLE, fs_read_capability, require_non_empty_grants, resolve_root_handle,
-        workspace_read_footprint,
+        DEFAULT_ROOT_HANDLE, fs_read_capability, network_connect_capability,
+        require_network_connect, require_non_empty_grants, require_secret_use, resolve_root_handle,
+        secret_use_capability, workspace_read_footprint,
     },
-    error::{sanitize_output_text, truncate_utf8_bytes},
+    error::{InsightError, sanitize_output_text, truncate_utf8_bytes},
     jfind::{
         judge::{JudgeFilenameCandidate, JudgeSketchCard, LexicalFallbackJudge, PassageJudgePort},
         lexical::{HeatRange, LexicalPriorRanker, Passage},
@@ -200,6 +201,22 @@ impl JfindTool {
         ctx: &ToolExecutionContext,
     ) -> Result<JfindResult, SdkError> {
         require_non_empty_grants(invocation)?;
+        if let Some(egress) = self.judge.egress_authority() {
+            require_network_connect(
+                invocation,
+                &egress.origin,
+                egress.protocol,
+                &egress.redirect_policy,
+            )?;
+            if let Some(ref secret_handle) = egress.secret_handle {
+                require_secret_use(
+                    invocation,
+                    secret_handle,
+                    &egress.origin,
+                    &egress.secret_operation,
+                )?;
+            }
+        }
         if ctx.cancel.is_cancelled() {
             return Err(SdkError::Cancelled(
                 "jfind cancelled before start".to_owned(),
@@ -248,6 +265,11 @@ impl JfindTool {
         let mut name_scores: BTreeMap<String, f64> = BTreeMap::new();
 
         if !shortlist.is_empty() {
+            if ctx.cancel.is_cancelled() {
+                return Err(SdkError::Cancelled(
+                    "jfind cancelled before filename scoring".to_owned(),
+                ));
+            }
             let candidates: Vec<JudgeFilenameCandidate> = shortlist
                 .iter()
                 .enumerate()
@@ -276,6 +298,12 @@ impl JfindTool {
                             stats.filenames_judged = stats.filenames_judged.saturating_add(1);
                         }
                     }
+                }
+                Err(InsightError::Cancelled { context }) => {
+                    return Err(SdkError::Cancelled(context));
+                }
+                Err(InsightError::CapabilityDenied { reason }) => {
+                    return Err(SdkError::CapabilityDenied(reason));
                 }
                 Err(error) => {
                     stats.judge_failures = stats.judge_failures.saturating_add(1);
@@ -353,6 +381,11 @@ impl JfindTool {
 
         let mut sketch_scores: BTreeMap<(usize, usize), f64> = BTreeMap::new();
         if !sketch_cards.is_empty() {
+            if ctx.cancel.is_cancelled() {
+                return Err(SdkError::Cancelled(
+                    "jfind cancelled before sketch scoring".to_owned(),
+                ));
+            }
             stats.sketches_scored = sketch_cards.len();
             stats.judge_requests = stats.judge_requests.saturating_add(1);
             match self
@@ -376,6 +409,12 @@ impl JfindTool {
                             .unwrap_or(self.config.sketch_cutoff);
                         sketch_scores.insert((file_idx, passage_idx), prob);
                     }
+                }
+                Err(InsightError::Cancelled { context }) => {
+                    return Err(SdkError::Cancelled(context));
+                }
+                Err(InsightError::CapabilityDenied { reason }) => {
+                    return Err(SdkError::CapabilityDenied(reason));
                 }
                 Err(error) => {
                     stats.judge_failures = stats.judge_failures.saturating_add(1);
@@ -444,6 +483,11 @@ impl JfindTool {
                 continue;
             }
 
+            if ctx.cancel.is_cancelled() {
+                return Err(SdkError::Cancelled(
+                    "jfind cancelled before passage verification".to_owned(),
+                ));
+            }
             stats.judge_requests = stats.judge_requests.saturating_add(1);
             match self
                 .judge
@@ -501,6 +545,12 @@ impl JfindTool {
                         });
                     }
                 }
+                Err(InsightError::Cancelled { context }) => {
+                    return Err(SdkError::Cancelled(context));
+                }
+                Err(InsightError::CapabilityDenied { reason }) => {
+                    return Err(SdkError::CapabilityDenied(reason));
+                }
                 Err(error) => {
                     stats.judge_failures = stats.judge_failures.saturating_add(1);
                     record_failure(
@@ -556,6 +606,22 @@ impl JfindTool {
 impl Tool for JfindTool {
     fn descriptor(&self) -> ToolDescriptor {
         let max_file_u64 = u64::try_from(self.config.limits.clamped().max_file_bytes).ok();
+        let mut required_capabilities =
+            fs_read_capability(&self.config.default_root_handle, true, max_file_u64);
+        let egress = self.judge.egress_authority();
+        let (approval_severity, speculation_class) = if let Some(egress_auth) = egress {
+            required_capabilities.push(network_connect_capability(&egress_auth.origin));
+            if let Some(secret_handle) = egress_auth.secret_handle {
+                required_capabilities.push(secret_use_capability(
+                    secret_handle,
+                    &egress_auth.origin,
+                    &egress_auth.secret_operation,
+                ));
+            }
+            (ApprovalSeverity::High, SpeculationClass::None)
+        } else {
+            (ApprovalSeverity::Low, SpeculationClass::SnapshotRead)
+        };
         ToolDescriptor {
             tool_id: JFIND_TOOL_ID.to_owned(),
             description: "Semantic judge-guided code search with lexical prior ranking and byte-bounded verbatim passage verification.".to_owned(),
@@ -591,14 +657,10 @@ impl Tool for JfindTool {
             }),
             scheduling_class: SchedulingClass::Read,
             conflict_footprint: workspace_read_footprint(&self.config.default_root_handle),
-            approval_severity: ApprovalSeverity::Low,
-            speculation_class: SpeculationClass::SnapshotRead,
+            approval_severity,
+            speculation_class,
             mount_mode: MountMode::TopLevel,
-            required_capabilities: fs_read_capability(
-                &self.config.default_root_handle,
-                true,
-                max_file_u64,
-            ),
+            required_capabilities,
         }
     }
 
