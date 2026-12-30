@@ -225,7 +225,6 @@ struct VerifyInput {
 #[derive(Debug)]
 pub struct VerifyTool {
     default_root_handle: String,
-    workspace_dir: PathBuf,
     limits: InsightLimits,
     ledger: Arc<EvidenceLedger>,
     executor: Arc<dyn ConfinedExecPort>,
@@ -235,11 +234,10 @@ pub struct VerifyTool {
 }
 
 impl VerifyTool {
-    /// Construct a [`VerifyTool`] bound to `workspace_dir`, shared `ledger`, confined `executor`,
+    /// Construct a [`VerifyTool`] bound to the shared `ledger`, confined `executor`,
     /// host-controlled `allowlist`, and explicitly pre-approved `brokered_checks`.
     pub fn new(
         default_root_handle: impl Into<String>,
-        workspace_dir: impl Into<PathBuf>,
         limits: InsightLimits,
         ledger: Arc<EvidenceLedger>,
         executor: Arc<dyn ConfinedExecPort>,
@@ -248,7 +246,6 @@ impl VerifyTool {
     ) -> Self {
         Self {
             default_root_handle: default_root_handle.into(),
-            workspace_dir: workspace_dir.into(),
             limits: limits.clamped(),
             ledger,
             executor,
@@ -849,13 +846,15 @@ fn discover_workspace_checks(
             });
         }
     }
-    let (shell_batches, mut shell_gaps) =
-        shellcheck_batches(workspace_files.keys().filter_map(|path| {
+    let shell_paths = workspace_files
+        .keys()
+        .filter(|path| {
             Path::new(path)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
-                .then(|| path.clone())
-        }));
+        })
+        .cloned();
+    let (shell_batches, mut shell_gaps) = shellcheck_batches(shell_paths);
     gaps.append(&mut shell_gaps);
     for shell_files in shell_batches {
         let mut args = vec!["--format=json".to_owned(), "--".to_owned()];
@@ -1067,7 +1066,7 @@ mod verification_binding_regression_tests {
             .map(|idx| (format!("scripts/check-{idx:03}.sh"), String::new()))
             .collect();
         let (checks, gaps) = discover_workspace_checks(&files);
-        assert!(gaps.is_empty());
+        assert_eq!(gaps.len(), 0);
         let shell_checks: Vec<&PlannedCheck> = checks
             .iter()
             .filter(|check| check.ecosystem == CheckEcosystem::Shell)
@@ -1088,7 +1087,7 @@ mod verification_binding_regression_tests {
     fn verify_and_cleanse_cargo_use_writable_private_target_without_workspace_writes() {
         let files = BTreeMap::from([("Cargo.toml".to_owned(), String::new())]);
         let (checks, gaps) = discover_workspace_checks(&files);
-        assert!(gaps.is_empty());
+        assert_eq!(gaps.len(), 0);
         assert!(
             checks
                 .iter()

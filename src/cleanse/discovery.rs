@@ -29,8 +29,10 @@ use crate::{
 const MAX_SHELLCHECK_BATCH_FILES: usize = 128;
 const MAX_SHELLCHECK_ARGV_BYTES: usize = 16 * 1024;
 
-/// Deterministically partition shell paths into complete ShellCheck batches bounded by both file
-/// count and aggregate argv bytes. Paths too large to fit are reported as explicit gaps.
+type DiscoveryResult = (Vec<CheckerPlan>, Vec<SkippedCheck>, Vec<String>);
+
+/// Deterministically partition shell paths into complete `ShellCheck` batches bounded by both
+/// file count and aggregate argv bytes. Paths too large to fit are reported as explicit gaps.
 pub(crate) fn shellcheck_batches<I>(paths: I) -> (Vec<Vec<String>>, Vec<String>)
 where
     I: IntoIterator<Item = String>,
@@ -298,12 +300,12 @@ impl CheckerDiscovery {
         self
     }
 
-    /// Inspect `project_root` through a handle-confined [`oms_platform_fs_safe::ConfinedRoot`]
+    /// Inspect `project_root` through a handle-confined [`oms_platform_fs_safe::ConfinedRoot`].
     /// Discover runnable plans while retaining every bounded traversal and batching gap.
     pub(crate) fn discover_with_gaps(
         &self,
         options: &DiscoveryOptions,
-    ) -> Result<(Vec<CheckerPlan>, Vec<SkippedCheck>, Vec<String>), InsightError> {
+    ) -> Result<DiscoveryResult, InsightError> {
         let reader = ConfinedRootReader::open(&self.project_root, &self.limits)?;
         let (entries, mut gaps) = reader.list_files(false)?;
         let paths: BTreeSet<String> = entries
@@ -443,13 +445,15 @@ impl CheckerDiscovery {
             }
         }
 
-        // Shell scripts
-        let (shell_batches, mut shell_gaps) = shellcheck_batches(paths.iter().filter_map(|path| {
-            Path::new(path)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
-                .then(|| path.clone())
-        }));
+        let shell_paths = paths
+            .iter()
+            .filter(|path| {
+                Path::new(path)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
+            })
+            .cloned();
+        let (shell_batches, mut shell_gaps) = shellcheck_batches(shell_paths);
         gaps.append(&mut shell_gaps);
         for shell_files in shell_batches {
             let mut args = vec!["--format=json".to_owned(), "--".to_owned()];
@@ -762,7 +766,7 @@ mod discovery_regression_tests {
             .map(|idx| format!("scripts/check-{idx:03}.sh"))
             .collect();
         let (batches, gaps) = shellcheck_batches(paths.clone());
-        assert!(gaps.is_empty());
+        assert_eq!(gaps.len(), 0);
         assert!(batches.len() > 1);
         let flattened: Vec<String> = batches.into_iter().flatten().collect();
         assert_eq!(flattened, paths);

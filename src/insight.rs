@@ -159,7 +159,6 @@ impl InsightPack {
         let impact = Arc::new(ImpactTool::new(config.default_root_handle.clone(), limits));
         let verify = Arc::new(VerifyTool::new(
             config.default_root_handle.clone(),
-            config.workspace_dir.clone(),
             limits,
             Arc::clone(&ledger),
             Arc::clone(&executor),

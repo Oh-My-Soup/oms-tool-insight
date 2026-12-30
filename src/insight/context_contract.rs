@@ -654,7 +654,7 @@ fn canonical_public_shape(
         {
             declaration_text
         }
-        ("rs", crate::insight::SymbolKind::Function) => {
+        ("rs" | "go", crate::insight::SymbolKind::Function) => {
             canonical_function_signature(&signature_text)?
         }
         ("rs", crate::insight::SymbolKind::Type)
@@ -663,9 +663,6 @@ fn canonical_public_shape(
                 .any(|word| matches!(*word, "struct" | "enum" | "trait" | "type")) =>
         {
             declaration_text
-        }
-        ("go", crate::insight::SymbolKind::Function) => {
-            canonical_function_signature(&signature_text)?
         }
         ("go", crate::insight::SymbolKind::Type) => declaration_text,
         ("py" | "pyi", crate::insight::SymbolKind::Function) => {

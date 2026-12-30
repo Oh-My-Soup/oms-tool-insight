@@ -51,26 +51,6 @@ pub(super) const DENIED_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
-/// Lockfiles excluded from semantic search and source symbol indexing, yet hashed into
-/// verification revisions so dependency changes always invalidate verification reuse.
-pub(super) const LOCKFILES: &[&str] = &[
-    "Cargo.lock",
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "bun.lock",
-    "bun.lockb",
-    "poetry.lock",
-    "Pipfile.lock",
-    "composer.lock",
-    "Gemfile.lock",
-    "go.sum",
-    "go.work.sum",
-    "flake.lock",
-    "uv.lock",
-    "pdm.lock",
-];
-
 /// Lockfiles and OS metadata files excluded from semantic search and source indexing.
 const DENIED_FILES: &[&str] = &[
     "Cargo.lock",
