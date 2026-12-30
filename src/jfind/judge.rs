@@ -1,6 +1,6 @@
 //! Pluggable semantic judge port (`PassageJudgePort`) plus deterministic offline lexical judge
-//! and DNS-pinned, SSRF-hardened brokered HTTP judge adapter (`HttpCredentialBroker::execute_http_pinned`
-//! + `RedirectPolicy::DenyAll`).
+//! and DNS-pinned, SSRF-hardened brokered HTTP judge adapter
+//! (`HttpCredentialBroker::execute_http_pinned_stream` + `RedirectPolicy::DenyAll`).
 
 use std::{
     collections::BTreeMap,
@@ -14,7 +14,7 @@ use oms_contracts::{
     CapabilityEpoch, HttpBrokerRequest, LeaseEpoch, NetworkProtocol, PolicyEpoch, RedirectPolicy,
     SecretHandleId,
 };
-use oms_sdk::{CancelSignal, HttpCredentialBroker};
+use oms_sdk::{CancelSignal, HttpCredentialBroker, PinnedHttpStreamError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -265,7 +265,7 @@ impl PassageJudgePort for LexicalFallbackJudge {
 }
 
 /// Async DNS resolver used by [`BrokeredHttpJudge`] to pin validated public socket addresses
-/// before calling [`HttpCredentialBroker::execute_http_pinned`] (`CS-34`).
+/// before calling [`HttpCredentialBroker::execute_http_pinned_stream`] (`CS-34`).
 #[async_trait]
 pub trait JudgeDnsResolver: Send + Sync {
     /// Resolve `host:port` to candidate [`SocketAddr`] values prior to SSRF validation.
@@ -522,8 +522,9 @@ fn parse_valid_port(raw: &str) -> Result<u16, InsightError> {
     Ok(port)
 }
 
-/// Configuration for [`BrokeredHttpJudge`] strictly using [`HttpCredentialBroker::execute_http_pinned`]
-/// + opaque [`SecretHandleId`] + [`RedirectPolicy::DenyAll`] (`R19`, `B5`).
+/// Configuration for [`BrokeredHttpJudge`] strictly using
+/// [`HttpCredentialBroker::execute_http_pinned_stream`] + opaque [`SecretHandleId`] +
+/// [`RedirectPolicy::DenyAll`] (`R19`, `B5`).
 #[derive(Debug, Clone)]
 pub struct BrokeredHttpJudgeConfig {
     /// HTTPS endpoint URL accepting structured JSON scoring payloads.
@@ -556,8 +557,9 @@ pub fn canonical_https_origin(host: &str, port: u16) -> String {
 }
 
 /// External semantic judge adapter strictly routing through
-/// [`HttpCredentialBroker::execute_http_pinned`] with SSRF validation, declared endpoint/secret
-/// egress authority, cancellable DNS/HTTP operations, and [`RedirectPolicy::DenyAll`].
+/// [`HttpCredentialBroker::execute_http_pinned_stream`] with source-enforced response bounds, SSRF
+/// validation, declared endpoint/secret egress authority, cancellable DNS/HTTP operations, and
+/// [`RedirectPolicy::DenyAll`].
 pub struct BrokeredHttpJudge {
     broker: Arc<dyn HttpCredentialBroker>,
     dns_resolver: Arc<dyn JudgeDnsResolver>,
@@ -585,6 +587,11 @@ impl BrokeredHttpJudge {
         dns_resolver: Arc<dyn JudgeDnsResolver>,
     ) -> Result<Self, InsightError> {
         let (host, port) = validate_judge_endpoint_url(&config.endpoint_url)?;
+        if !broker.supports_pinned_http_stream() {
+            return Err(InsightError::capability_denied(
+                "brokered judge requires source-bounded execute_http_pinned_stream support",
+            ));
+        }
         let origin = canonical_https_origin(&host, port);
         Ok(Self {
             broker,
@@ -706,7 +713,7 @@ impl BrokeredHttpJudge {
         };
 
         let started = Instant::now();
-        let response = tokio::select! {
+        let mut response_stream = tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 return Err(InsightError::Cancelled {
@@ -715,7 +722,11 @@ impl BrokeredHttpJudge {
             }
             outcome = tokio::time::timeout(
                 timeout,
-                self.broker.execute_http_pinned(request, &pinned_addrs),
+                self.broker.execute_http_pinned_stream(
+                    request,
+                    &pinned_addrs,
+                    MAX_JUDGE_RESPONSE_BYTES,
+                ),
             ) => {
                 match outcome {
                     Ok(result) => result?,
@@ -725,6 +736,45 @@ impl BrokeredHttpJudge {
                             timeout_ms,
                         });
                     }
+                }
+            }
+        };
+
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            response_stream.close();
+            return Err(InsightError::TimedOut {
+                context: format!("brokered judge HTTP request to `{}`", self.host),
+                timeout_ms,
+            });
+        }
+        let response = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(InsightError::Cancelled {
+                    context: "brokered judge HTTP request".to_owned(),
+                });
+            }
+            outcome = response_stream.collect_bounded(MAX_JUDGE_RESPONSE_BYTES, remaining) => {
+                match outcome {
+                    Ok(response) => response,
+                    Err(PinnedHttpStreamError::ResponseTooLarge { observed_bytes, .. }) => {
+                        let observed = observed_bytes
+                            .and_then(|bytes| usize::try_from(bytes).ok())
+                            .unwrap_or(usize::MAX);
+                        return Err(InsightError::LimitExceeded {
+                            limit_name: "max_judge_response_bytes",
+                            limit: MAX_JUDGE_RESPONSE_BYTES,
+                            observed,
+                        });
+                    }
+                    Err(PinnedHttpStreamError::TimedOut(_)) => {
+                        return Err(InsightError::TimedOut {
+                            context: format!("brokered judge HTTP request to `{}`", self.host),
+                            timeout_ms,
+                        });
+                    }
+                    Err(PinnedHttpStreamError::Sdk(error)) => return Err(error.into()),
                 }
             }
         };

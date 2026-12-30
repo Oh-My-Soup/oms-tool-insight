@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -18,7 +18,8 @@ use oms_contracts::{
 use oms_sdk::{
     CancelSignal, EarlierSettled, HostCapProxy, HostFsDirEntry, HostFsListRequest,
     HostFsListResponse, HostFsReadRequest, HostFsReadResponse, HostFsWriteRequest,
-    HostFsWriteResponse, HttpCredentialBroker, ProgressReporter, SdkError, ToolExecutionContext,
+    HostFsWriteResponse, HttpCredentialBroker, PinnedHttpResponseHead, PinnedHttpResponseStream,
+    ProgressReporter, SdkError, ToolExecutionContext,
 };
 use oms_tool_insight::{
     ConfinedCommandRequest, ConfinedCommandResult, ConfinedExecPort, DEFAULT_ROOT_HANDLE,
@@ -433,18 +434,161 @@ impl HttpCredentialBroker for CapturingHttpBroker {
 
     async fn execute_http_pinned(
         &self,
+        _req: HttpBrokerRequest,
+        _pinned_addrs: &[std::net::SocketAddr],
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "buffered execute_http_pinned must never be called by BrokeredHttpJudge".to_owned(),
+        ))
+    }
+
+    fn supports_pinned_http_stream(&self) -> bool {
+        true
+    }
+
+    async fn execute_http_pinned_stream(
+        &self,
         req: HttpBrokerRequest,
         pinned_addrs: &[std::net::SocketAddr],
-    ) -> Result<HttpBrokerResponse, SdkError> {
+        max_response_bytes: usize,
+    ) -> Result<PinnedHttpResponseStream, SdkError> {
         *self.last_request.lock().unwrap() = Some(req);
         *self.last_pinned.lock().unwrap() = Some(pinned_addrs.to_vec());
-        Ok(HttpBrokerResponse {
+        let head = PinnedHttpResponseHead {
             status: self.response_status,
             headers: BTreeMap::new(),
-            body: self.response_body.clone(),
             final_url: "https://judge.example.invalid/score".to_owned(),
             redirect_count: 0,
+        };
+        let (mut writer, response) = PinnedHttpResponseStream::channel(head, max_response_bytes, 1);
+        let response_body = self.response_body.clone();
+        let _producer = tokio::spawn(async move {
+            if matches!(writer.send_chunk(&response_body).await, Ok(true)) {
+                let _finished = writer.finish().await;
+            }
+        });
+        Ok(response)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StreamingResponseScenario {
+    ChunkedWithoutContentLength,
+    DeclaredOversize,
+}
+
+struct SourceBoundedStreamingBroker {
+    scenario: StreamingResponseScenario,
+    requested_limit: AtomicUsize,
+    producer_observed_bytes: Arc<AtomicUsize>,
+    producer_stopped: Arc<AtomicBool>,
+    buffered_calls: AtomicUsize,
+    producer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl SourceBoundedStreamingBroker {
+    fn new(scenario: StreamingResponseScenario) -> Arc<Self> {
+        Arc::new(Self {
+            scenario,
+            requested_limit: AtomicUsize::new(0),
+            producer_observed_bytes: Arc::new(AtomicUsize::new(0)),
+            producer_stopped: Arc::new(AtomicBool::new(false)),
+            buffered_calls: AtomicUsize::new(0),
+            producer: Mutex::new(None),
         })
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for SourceBoundedStreamingBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "unpinned execute_http must never be called by BrokeredHttpJudge".to_owned(),
+        ))
+    }
+
+    async fn execute_http_pinned(
+        &self,
+        _req: HttpBrokerRequest,
+        _pinned_addrs: &[std::net::SocketAddr],
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        self.buffered_calls.fetch_add(1, Ordering::SeqCst);
+        Err(SdkError::CapabilityDenied(
+            "buffered execute_http_pinned must never be called by BrokeredHttpJudge".to_owned(),
+        ))
+    }
+
+    fn supports_pinned_http_stream(&self) -> bool {
+        true
+    }
+
+    async fn execute_http_pinned_stream(
+        &self,
+        _req: HttpBrokerRequest,
+        _pinned_addrs: &[std::net::SocketAddr],
+        max_response_bytes: usize,
+    ) -> Result<PinnedHttpResponseStream, SdkError> {
+        const PRODUCER_CHUNK_BYTES: usize = 64 * 1024;
+
+        self.requested_limit
+            .store(max_response_bytes, Ordering::SeqCst);
+        let headers = match self.scenario {
+            StreamingResponseScenario::ChunkedWithoutContentLength => BTreeMap::new(),
+            StreamingResponseScenario::DeclaredOversize => BTreeMap::from([(
+                "content-length".to_owned(),
+                (max_response_bytes + 1).to_string(),
+            )]),
+        };
+        let head = PinnedHttpResponseHead {
+            status: 200,
+            headers,
+            final_url: "https://judge.example.invalid/score".to_owned(),
+            redirect_count: 0,
+        };
+        let (mut writer, response) = PinnedHttpResponseStream::channel(head, max_response_bytes, 1);
+        match self.scenario {
+            StreamingResponseScenario::ChunkedWithoutContentLength => {
+                let observed = Arc::clone(&self.producer_observed_bytes);
+                let stopped = Arc::clone(&self.producer_stopped);
+                let producer = tokio::spawn(async move {
+                    let chunk = vec![b'x'; PRODUCER_CHUNK_BYTES];
+                    loop {
+                        observed.fetch_add(chunk.len(), Ordering::SeqCst);
+                        if !matches!(writer.send_chunk(&chunk).await, Ok(true)) {
+                            stopped.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                });
+                *self.producer.lock().unwrap() = Some(producer);
+            }
+            StreamingResponseScenario::DeclaredOversize => {
+                self.producer_stopped
+                    .store(writer.is_closed(), Ordering::SeqCst);
+                if !writer.is_closed() {
+                    self.producer_observed_bytes
+                        .fetch_add(PRODUCER_CHUNK_BYTES, Ordering::SeqCst);
+                    let accepted = writer.send_chunk(&vec![b'x'; PRODUCER_CHUNK_BYTES]).await;
+                    self.producer_stopped
+                        .store(!matches!(accepted, Ok(true)), Ordering::SeqCst);
+                }
+            }
+        }
+        Ok(response)
+    }
+}
+
+struct NonStreamingBroker {
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for NonStreamingBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(SdkError::CapabilityDenied(
+            "non-streaming broker dispatched unexpectedly".to_owned(),
+        ))
     }
 }
 
@@ -514,7 +658,7 @@ async fn brokered_http_judge_enforces_dns_pinning_ssrf_blocks_and_bounded_error_
         Err(InsightError::CapabilityDenied { .. })
     ));
 
-    // Valid public pinned address succeeds strictly via execute_http_pinned with RedirectPolicy::DenyAll.
+    // Valid public pinned address succeeds strictly via source-bounded streaming with RedirectPolicy::DenyAll.
     let public_addr: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
     let secret = SecretHandleId::new("judge-api-key").unwrap();
     let judge = BrokeredHttpJudge::with_dns_resolver(
@@ -591,6 +735,98 @@ async fn brokered_http_judge_enforces_dns_pinning_ssrf_blocks_and_bounded_error_
         "error preview exceeded bound: {}",
         msg.len()
     );
+}
+
+#[tokio::test]
+async fn brokered_http_judge_requires_source_bounded_streaming_and_stops_oversized_producers() {
+    const JUDGE_RESPONSE_LIMIT: usize = 512 * 1024;
+    const PRODUCER_CHUNK_BYTES: usize = 64 * 1024;
+
+    let unsupported = Arc::new(NonStreamingBroker {
+        calls: AtomicUsize::new(0),
+    });
+    let unsupported_judge = BrokeredHttpJudge::with_dns_resolver(
+        Arc::clone(&unsupported) as Arc<dyn HttpCredentialBroker>,
+        BrokeredHttpJudgeConfig {
+            endpoint_url: "https://judge.example.invalid/score".to_owned(),
+            secret_handle: None,
+            timeout_ms: 2_000,
+            lease_epoch: LeaseEpoch::initial(),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        },
+        Arc::new(StaticJudgeDnsResolver::new(vec![
+            "93.184.216.34:443".parse().unwrap(),
+        ])),
+    );
+    assert!(matches!(
+        unsupported_judge,
+        Err(InsightError::CapabilityDenied { .. })
+    ));
+    assert_eq!(unsupported.calls.load(Ordering::SeqCst), 0);
+
+    let public_addr = "93.184.216.34:443".parse().unwrap();
+    for (scenario, expected_observed) in [
+        (
+            StreamingResponseScenario::ChunkedWithoutContentLength,
+            JUDGE_RESPONSE_LIMIT + PRODUCER_CHUNK_BYTES,
+        ),
+        (
+            StreamingResponseScenario::DeclaredOversize,
+            JUDGE_RESPONSE_LIMIT + 1,
+        ),
+    ] {
+        let broker = SourceBoundedStreamingBroker::new(scenario);
+        let judge = BrokeredHttpJudge::with_dns_resolver(
+            Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+            BrokeredHttpJudgeConfig {
+                endpoint_url: "https://judge.example.invalid/score".to_owned(),
+                secret_handle: None,
+                timeout_ms: 2_000,
+                lease_epoch: LeaseEpoch::initial(),
+                policy_epoch: PolicyEpoch::initial(),
+                capability_epoch: CapabilityEpoch::initial(),
+            },
+            Arc::new(StaticJudgeDnsResolver::new(vec![public_addr])),
+        )
+        .unwrap();
+
+        let error = judge
+            .score_filenames("auth", &[], CancelSignal::never())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            InsightError::LimitExceeded {
+                limit_name: "max_judge_response_bytes",
+                limit: JUDGE_RESPONSE_LIMIT,
+                observed,
+            } if observed == expected_observed
+        ));
+        let producer = broker.producer.lock().unwrap().take();
+        if let Some(producer) = producer {
+            producer.await.unwrap();
+        }
+        assert_eq!(
+            broker.requested_limit.load(Ordering::SeqCst),
+            JUDGE_RESPONSE_LIMIT
+        );
+        assert_eq!(broker.buffered_calls.load(Ordering::SeqCst), 0);
+        assert!(broker.producer_stopped.load(Ordering::SeqCst));
+        match scenario {
+            StreamingResponseScenario::ChunkedWithoutContentLength => assert_eq!(
+                broker.producer_observed_bytes.load(Ordering::SeqCst),
+                JUDGE_RESPONSE_LIMIT + PRODUCER_CHUNK_BYTES
+            ),
+            StreamingResponseScenario::DeclaredOversize => {
+                assert_eq!(
+                    broker.producer_observed_bytes.load(Ordering::SeqCst),
+                    0,
+                    "declared oversized response must terminate before any body read"
+                );
+            }
+        }
+    }
 }
 
 #[test]

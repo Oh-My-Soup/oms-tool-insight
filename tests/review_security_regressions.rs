@@ -33,8 +33,8 @@ use oms_contracts::{
 use oms_sdk::{
     CancelSignal, EarlierSettled, EpochSnapshot, HostCapProxy, HostFsDirEntry, HostFsListRequest,
     HostFsListResponse, HostFsReadRequest, HostFsReadResponse, HostFsWriteRequest,
-    HostFsWriteResponse, HttpCredentialBroker, ProgressReporter, SdkError, Tool,
-    ToolExecutionContext,
+    HostFsWriteResponse, HttpCredentialBroker, PinnedHttpResponseHead, PinnedHttpResponseStream,
+    ProgressReporter, SdkError, Tool, ToolExecutionContext,
 };
 use oms_tool_insight::{
     BENCH_PROGRAM_HANDLE, BrokeredCheckSpec, BrokeredHttpJudge, BrokeredHttpJudgeConfig,
@@ -1558,19 +1558,40 @@ impl HttpCredentialBroker for RecordingBroker {
         _req: HttpBrokerRequest,
         _pinned_addrs: &[SocketAddr],
     ) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::CapabilityDenied(
+            "buffered execute_http_pinned must never be called by BrokeredHttpJudge".to_owned(),
+        ))
+    }
+
+    fn supports_pinned_http_stream(&self) -> bool {
+        true
+    }
+
+    async fn execute_http_pinned_stream(
+        &self,
+        _req: HttpBrokerRequest,
+        _pinned_addrs: &[SocketAddr],
+        max_response_bytes: usize,
+    ) -> Result<PinnedHttpResponseStream, SdkError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if !self.delay.is_zero() {
             tokio::time::sleep(self.delay).await;
         }
-        Ok(HttpBrokerResponse {
+        let head = PinnedHttpResponseHead {
             status: 200,
             headers: BTreeMap::new(),
-            body:
-                br#"{"scores":{"e0":0.88,"s0_0":0.9,"p0":0.92},"input_tokens":5,"output_tokens":2}"#
-                    .to_vec(),
             final_url: "https://judge.example.invalid/score".to_owned(),
             redirect_count: 0,
-        })
+        };
+        let (mut writer, response) = PinnedHttpResponseStream::channel(head, max_response_bytes, 1);
+        let body =
+            br#"{"scores":{"e0":0.88,"s0_0":0.9,"p0":0.92},"input_tokens":5,"output_tokens":2}"#;
+        let _producer = tokio::spawn(async move {
+            if matches!(writer.send_chunk(body).await, Ok(true)) {
+                let _finished = writer.finish().await;
+            }
+        });
+        Ok(response)
     }
 }
 
@@ -1710,7 +1731,7 @@ async fn brokered_jfind_declares_and_enforces_endpoint_and_credential_bound_egre
     }
     assert_eq!(broker.calls.load(Ordering::SeqCst), 0);
 
-    // 3. Exact FsRead + NetworkConnect + SecretUse succeeds via execute_http_pinned.
+    // 3. Exact FsRead + NetworkConnect + SecretUse succeeds via source-bounded pinned streaming.
     let ok = tool
         .search(
             &make_invocation(
