@@ -328,8 +328,7 @@ impl Tool for ProbeTool {
                         rows.push(format!("{step_no} FAIL: probe output exceeded 4 MiB cap"));
                         break;
                     }
-                    let mut problems =
-                        check_probe_expectations(&combined, is_err, tokens, expect);
+                    let mut problems = check_probe_expectations(&combined, is_err, tokens, expect);
                     if capture_truncated {
                         problems.insert(0, "output truncated; observation incomplete".to_owned());
                     }

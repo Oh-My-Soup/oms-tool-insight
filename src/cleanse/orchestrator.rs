@@ -183,8 +183,7 @@ impl CleanseOrchestrator {
                 result.report.incomplete_reasons.push(gap);
             }
         }
-        if result.status == CleanseRunStatus::Clean
-            && !result.report.incomplete_reasons.is_empty()
+        if result.status == CleanseRunStatus::Clean && !result.report.incomplete_reasons.is_empty()
         {
             result.status = CleanseRunStatus::Stalled;
         }

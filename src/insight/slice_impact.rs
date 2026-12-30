@@ -650,14 +650,8 @@ mod slice_regression_tests {
         let text = "0123456789abcdef\n".repeat(1_000);
         let mut rows = Vec::new();
         let mut retained = 0usize;
-        let truncated = append_numbered_excerpt_bounded(
-            &mut rows,
-            &text,
-            1,
-            usize::MAX,
-            &mut retained,
-            256,
-        );
+        let truncated =
+            append_numbered_excerpt_bounded(&mut rows, &text, 1, usize::MAX, &mut retained, 256);
         assert!(truncated);
         assert!(retained <= 256);
         assert!(rows.len() < 1_000);

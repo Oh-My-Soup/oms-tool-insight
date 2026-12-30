@@ -43,7 +43,6 @@ pub fn is_verification_input_file(rel_path: &str) -> bool {
     !parent_dirs.iter().any(|dir| DENIED_DIRS.contains(dir))
 }
 
-
 /// Compute a deterministic SHA-256 verification revision over raw file digests and coverage gaps.
 pub fn compute_verification_revision(
     file_digests: &BTreeMap<String, String>,
@@ -212,7 +211,10 @@ impl BrokeredWorkspaceReader<'_> {
                     format!("{}/{}", dir_path.as_str(), item.name)
                 };
                 let Ok(rel_path) = RelativeResourcePath::parse(&joined) else {
-                    gaps.push(format!("invalid verification path omitted beneath `{}`", dir_path.as_str()));
+                    gaps.push(format!(
+                        "invalid verification path omitted beneath `{}`",
+                        dir_path.as_str()
+                    ));
                     continue;
                 };
                 if item.is_dir {

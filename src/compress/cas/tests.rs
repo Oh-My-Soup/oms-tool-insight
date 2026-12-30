@@ -153,11 +153,13 @@ async fn stale_epoch_precedes_fail_closed_capability_result() {
     let source_path = RelativeResourcePath::parse("docs/source.md").unwrap();
     let destination_path = RelativeResourcePath::parse("docs/fresh.md").unwrap();
     let writer = writer(workspace.path(), &root_handle);
-    writer.update_expected_epochs(EpochSnapshot {
-        lease_epoch: LeaseEpoch::new(9),
-        policy_epoch: PolicyEpoch::initial(),
-        capability_epoch: CapabilityEpoch::initial(),
-    }).unwrap();
+    writer
+        .update_expected_epochs(EpochSnapshot {
+            lease_epoch: LeaseEpoch::new(9),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        })
+        .unwrap();
 
     let result = writer
         .fs_write_cas(request(

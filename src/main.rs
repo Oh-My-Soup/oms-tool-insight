@@ -128,15 +128,23 @@ fn apply_standalone_policy(
     let Some(path) = policy_path else {
         return Ok(config);
     };
-    let metadata = fs::metadata(path)
-        .map_err(|error| format!("failed to stat --bench-policy `{}`: {error}", path.display()))?;
+    let metadata = fs::metadata(path).map_err(|error| {
+        format!(
+            "failed to stat --bench-policy `{}`: {error}",
+            path.display()
+        )
+    })?;
     if !metadata.is_file() || metadata.len() > MAX_STANDALONE_POLICY_BYTES {
         return Err(format!(
             "--bench-policy must be a regular file no larger than {MAX_STANDALONE_POLICY_BYTES} bytes"
         ));
     }
-    let bytes = fs::read(path)
-        .map_err(|error| format!("failed to read --bench-policy `{}`: {error}", path.display()))?;
+    let bytes = fs::read(path).map_err(|error| {
+        format!(
+            "failed to read --bench-policy `{}`: {error}",
+            path.display()
+        )
+    })?;
     let policy: StandalonePolicy = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid --bench-policy JSON: {error}"))?;
     if policy.bench_executables.len() > MAX_STANDALONE_EXECUTABLES {
@@ -207,21 +215,13 @@ fn apply_standalone_policy(
         config = config
             .allow_bench_executable(logical_name.clone(), pinned_path)
             .map_err(|error| format!("invalid --bench-policy executable: {error}"))?;
-        let handle =
-            oms_contracts::ResourceHandleId::new(oms_tool_insight::BENCH_PROGRAM_HANDLE)
-                .map_err(|error| format!("invalid benchmark program handle: {error}"))?;
+        let handle = oms_contracts::ResourceHandleId::new(oms_tool_insight::BENCH_PROGRAM_HANDLE)
+            .map_err(|error| format!("invalid benchmark program handle: {error}"))?;
         config
             .program_allowlist
-            .resolve_for_handle(
-                &handle,
-                &logical_name,
-                &[],
-                &workspace_canonical,
-            )
+            .resolve_for_handle(&handle, &logical_name, &[], &workspace_canonical)
             .map_err(|error| {
-                format!(
-                    "unresolvable --bench-policy executable `{logical_name}`: {error}"
-                )
+                format!("unresolvable --bench-policy executable `{logical_name}`: {error}")
             })?;
     }
     Ok(config)

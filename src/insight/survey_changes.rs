@@ -670,12 +670,8 @@ fn detect_actor_overlaps(edits: &[TrackedChangeRecord]) -> ActorOverlapReport {
             };
             let overlap_start = left.start_line.max(right.start_line);
             let overlap_end = left.end_line.min(right.end_line);
-            if unique.insert((
-                overlap_start,
-                overlap_end,
-                actor_pair.0,
-                actor_pair.1,
-            )) && rows.len() < MAX_RETAINED_OVERLAP_ROWS
+            if unique.insert((overlap_start, overlap_end, actor_pair.0, actor_pair.1))
+                && rows.len() < MAX_RETAINED_OVERLAP_ROWS
             {
                 rows.push(format!(
                     "overlapping lines {overlap_start}-{overlap_end} between `{}` and `{}`",

@@ -38,12 +38,12 @@ use oms_sdk::{
 };
 use oms_tool_insight::{
     BENCH_PROGRAM_HANDLE, BrokeredCheckSpec, BrokeredHttpJudge, BrokeredHttpJudgeConfig,
-    BrokeredWorkspaceReader, CHECKER_CARGO_HANDLE, CHECKER_PROGRAM_HANDLE,
-    CapturedStreamIdentity, ConfinedCommandRequest, ConfinedCommandResult, ConfinedExecPort,
-    DEFAULT_ROOT_HANDLE, InsightError, InsightLimits, InsightPack, InsightPackConfig,
-    JUDGE_SECRET_OPERATION, JfindConfig, JfindTool, JudgeDnsResolver, OmsConfinedExecutor,
-    PassageJudgePort, ProgramAllowlist, REDACTED_MARKER, StaticJudgeDnsResolver,
-    TOOLCHAIN_PROGRAM_HANDLE, VerificationEvidenceKind,
+    BrokeredWorkspaceReader, CHECKER_CARGO_HANDLE, CHECKER_PROGRAM_HANDLE, CapturedStreamIdentity,
+    ConfinedCommandRequest, ConfinedCommandResult, ConfinedExecPort, DEFAULT_ROOT_HANDLE,
+    InsightError, InsightLimits, InsightPack, InsightPackConfig, JUDGE_SECRET_OPERATION,
+    JfindConfig, JfindTool, JudgeDnsResolver, OmsConfinedExecutor, PassageJudgePort,
+    ProgramAllowlist, REDACTED_MARKER, StaticJudgeDnsResolver, TOOLCHAIN_PROGRAM_HANDLE,
+    VerificationEvidenceKind,
     cleanse::{
         CheckerDiscovery, CheckerExecutionState, CheckerPlan, CleanseAssignment,
         CleanseCheckResult, CleanseConfig, CleanseDiagnostic, CleanseDiagnosticReport,
@@ -2457,11 +2457,13 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
     assert!(!race_disk.exists());
 
     // 6. Advancing fencing epochs still takes precedence over unsupported publication.
-    confined_broker.update_expected_epochs(EpochSnapshot {
-        lease_epoch: LeaseEpoch::new(9),
-        policy_epoch: PolicyEpoch::initial(),
-        capability_epoch: CapabilityEpoch::initial(),
-    }).unwrap();
+    confined_broker
+        .update_expected_epochs(EpochSnapshot {
+            lease_epoch: LeaseEpoch::new(9),
+            policy_epoch: PolicyEpoch::initial(),
+            capability_epoch: CapabilityEpoch::initial(),
+        })
+        .unwrap();
     let stale_dest = RelativeResourcePath::parse("docs/stale.md").unwrap();
     let stale_err = confined_broker
         .fs_write_cas(BrokeredCasWriteRequest {
@@ -2930,7 +2932,10 @@ async fn bench_compare_uses_pre_redaction_raw_stream_identity() {
     ])
     .await;
     assert!(output.is_error);
-    assert_eq!(output.details_json["mismatches"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        output.details_json["mismatches"].as_array().unwrap().len(),
+        1
+    );
 }
 
 #[tokio::test]

@@ -6,11 +6,11 @@ mod orchestrator;
 mod parser;
 mod partitioner;
 
+pub(crate) use discovery::shellcheck_batches;
 pub use discovery::{
     CheckerDiscovery, CheckerExecutionState, CheckerPlan, CleanseCheckResult,
     CleanseDiagnosticReport, DiscoveryOptions, SkippedCheck,
 };
-pub(crate) use discovery::shellcheck_batches;
 pub use orchestrator::{
     CleanseConfig, CleanseLoopResult, CleanseOrchestrator, CleanseRunStatus, RepairWorkerOutcome,
     RepairWorkerPort,

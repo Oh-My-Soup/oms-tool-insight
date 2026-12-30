@@ -632,27 +632,25 @@ fn canonical_public_shape(
         .and_then(|value| value.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let declaration_text = extract_line_range(
-        text,
-        declaration.start_line,
-        declaration.end_line,
-    );
-    let signature_text = extract_line_range(
-        text,
-        declaration.start_line,
-        declaration.signature_end_line,
-    );
+    let declaration_text = extract_line_range(text, declaration.start_line, declaration.end_line);
+    let signature_text =
+        extract_line_range(text, declaration.start_line, declaration.signature_end_line);
     let words: Vec<&str> = declaration_text
         .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
         .filter(|word| !word.is_empty())
         .collect();
 
     let raw_shape = match (ext.as_str(), declaration.kind) {
-        ("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs", crate::insight::SymbolKind::Function) => {
-            canonical_function_signature(&signature_text)?
-        }
-        ("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs", crate::insight::SymbolKind::Type)
-            if words.iter().any(|word| matches!(*word, "interface" | "type" | "enum")) =>
+        (
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs",
+            crate::insight::SymbolKind::Function,
+        ) => canonical_function_signature(&signature_text)?,
+        (
+            "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs",
+            crate::insight::SymbolKind::Type,
+        ) if words
+            .iter()
+            .any(|word| matches!(*word, "interface" | "type" | "enum")) =>
         {
             declaration_text
         }
@@ -660,7 +658,9 @@ fn canonical_public_shape(
             canonical_function_signature(&signature_text)?
         }
         ("rs", crate::insight::SymbolKind::Type)
-            if words.iter().any(|word| matches!(*word, "struct" | "enum" | "trait" | "type")) =>
+            if words
+                .iter()
+                .any(|word| matches!(*word, "struct" | "enum" | "trait" | "type")) =>
         {
             declaration_text
         }
@@ -699,7 +699,10 @@ fn canonical_function_signature(raw: &str) -> Result<String, String> {
         }
         return Err("signature terminator was not parsed".to_owned());
     };
-    if trimmed.get(..open_body).is_some_and(|prefix| prefix.contains('{')) {
+    if trimmed
+        .get(..open_body)
+        .is_some_and(|prefix| prefix.contains('{'))
+    {
         return Err("ambiguous brace in function signature".to_owned());
     }
     Ok(trimmed.get(..open_body).unwrap_or_default().to_owned())

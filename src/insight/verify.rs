@@ -350,10 +350,7 @@ impl Tool for VerifyTool {
         let revision = verification_inputs.revision.clone();
         let revision_incomplete = verification_inputs.revision_incomplete;
         let staged_workspace = create_private_temp_dir().map_err(SdkError::from)?;
-        materialize_verification_snapshot(
-            staged_workspace.path(),
-            &verification_inputs.raw_files,
-        )?;
+        materialize_verification_snapshot(staged_workspace.path(), &verification_inputs.raw_files)?;
 
         let requested_files =
             validate_requested_paths(input.paths.as_deref(), &verification_inputs.files)?;
@@ -852,14 +849,13 @@ fn discover_workspace_checks(
             });
         }
     }
-    let (shell_batches, mut shell_gaps) = shellcheck_batches(
-        workspace_files.keys().filter_map(|path| {
+    let (shell_batches, mut shell_gaps) =
+        shellcheck_batches(workspace_files.keys().filter_map(|path| {
             Path::new(path)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
                 .then(|| path.clone())
-        }),
-    );
+        }));
     gaps.append(&mut shell_gaps);
     for shell_files in shell_batches {
         let mut args = vec!["--format=json".to_owned(), "--".to_owned()];
@@ -1022,7 +1018,6 @@ fn select_brokered_commands(
     Ok(checks)
 }
 
-
 #[cfg(test)]
 mod verification_binding_regression_tests {
     use super::*;
@@ -1057,15 +1052,9 @@ mod verification_binding_regression_tests {
     #[test]
     fn verify_fixture_change_invalidates_reuse() {
         let mut first = BTreeMap::new();
-        first.insert(
-            "tests/expected.txt".to_owned(),
-            sha256_hex(b"expected-a"),
-        );
+        first.insert("tests/expected.txt".to_owned(), sha256_hex(b"expected-a"));
         let mut second = first.clone();
-        second.insert(
-            "tests/expected.txt".to_owned(),
-            sha256_hex(b"expected-b"),
-        );
+        second.insert("tests/expected.txt".to_owned(), sha256_hex(b"expected-b"));
         assert_ne!(
             compute_verification_revision(&first, &[]),
             compute_verification_revision(&second, &[])
@@ -1100,9 +1089,12 @@ mod verification_binding_regression_tests {
         let files = BTreeMap::from([("Cargo.toml".to_owned(), String::new())]);
         let (checks, gaps) = discover_workspace_checks(&files);
         assert!(gaps.is_empty());
-        assert!(checks.iter().filter(|check| check.program == "cargo").all(
-            |check| check.args.iter().any(|arg| arg == "--locked")
-        ));
+        assert!(
+            checks
+                .iter()
+                .filter(|check| check.program == "cargo")
+                .all(|check| check.args.iter().any(|arg| arg == "--locked"))
+        );
         let staged = create_private_temp_dir().unwrap();
         let target = create_private_temp_dir().unwrap();
         assert_ne!(staged.path(), target.path());

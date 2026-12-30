@@ -663,9 +663,7 @@ fn expand_bench_argv(
         }
         let input_value = if input_count > 0 {
             Some(input.ok_or_else(|| {
-                SdkError::InvalidArgument(
-                    "`{input}` placeholder requires `inputs`".to_owned(),
-                )
+                SdkError::InvalidArgument("`{input}` placeholder requires `inputs`".to_owned())
             })?)
         } else {
             None
@@ -719,7 +717,9 @@ fn expand_bench_argv(
             current.push_str(tail.get(..offset).unwrap_or_default());
             if is_input {
                 current.push_str(input_value.unwrap_or_default());
-                cursor = cursor.saturating_add(offset).saturating_add("{input}".len());
+                cursor = cursor
+                    .saturating_add(offset)
+                    .saturating_add("{input}".len());
             } else {
                 current.push_str(&seed_str);
                 cursor = cursor.saturating_add(offset).saturating_add("{seed}".len());
