@@ -18,11 +18,53 @@ use serde::{Deserialize, Serialize};
 use crate::{
     caps::CHECKER_PROGRAM_HANDLE,
     cleanse::parser::{CleanseDiagnostic, DiagnosticParseInput, DiagnosticParser, ParserKind},
-    confined_exec::{ConfinedCommandRequest, ConfinedExecPort, ProgramAllowlist},
+    confined_exec::{
+        ConfinedCommandRequest, ConfinedExecPort, ProgramAllowlist, create_private_temp_dir,
+    },
     error::{InsightError, sanitize_output_text},
     limits::InsightLimits,
     workspace_fs::ConfinedRootReader,
 };
+
+const MAX_SHELLCHECK_BATCH_FILES: usize = 128;
+const MAX_SHELLCHECK_ARGV_BYTES: usize = 16 * 1024;
+
+/// Deterministically partition shell paths into complete ShellCheck batches bounded by both file
+/// count and aggregate argv bytes. Paths too large to fit are reported as explicit gaps.
+pub(crate) fn shellcheck_batches<I>(paths: I) -> (Vec<Vec<String>>, Vec<String>)
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut ordered: Vec<String> = paths.into_iter().collect();
+    ordered.sort();
+    ordered.dedup();
+    let prefix_bytes = "--format=json".len().saturating_add(1).saturating_add(3);
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = prefix_bytes;
+    let mut gaps = Vec::new();
+    for path in ordered {
+        let item_bytes = path.len().saturating_add(1);
+        if prefix_bytes.saturating_add(item_bytes) > MAX_SHELLCHECK_ARGV_BYTES {
+            gaps.push(format!(
+                "ShellCheck path omitted because argv item exceeds {MAX_SHELLCHECK_ARGV_BYTES} bytes"
+            ));
+            continue;
+        }
+        if current.len() >= MAX_SHELLCHECK_BATCH_FILES
+            || current_bytes.saturating_add(item_bytes) > MAX_SHELLCHECK_ARGV_BYTES
+        {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = prefix_bytes;
+        }
+        current_bytes = current_bytes.saturating_add(item_bytes);
+        current.push(path);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    (batches, gaps)
+}
 
 /// Options controlling checker discovery.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -257,13 +299,13 @@ impl CheckerDiscovery {
     }
 
     /// Inspect `project_root` through a handle-confined [`oms_platform_fs_safe::ConfinedRoot`]
-    /// without following symlinks and return discovered runnable checkers plus skipped tools.
-    pub fn discover(
+    /// Discover runnable plans while retaining every bounded traversal and batching gap.
+    pub(crate) fn discover_with_gaps(
         &self,
         options: &DiscoveryOptions,
-    ) -> Result<(Vec<CheckerPlan>, Vec<SkippedCheck>), InsightError> {
+    ) -> Result<(Vec<CheckerPlan>, Vec<SkippedCheck>, Vec<String>), InsightError> {
         let reader = ConfinedRootReader::open(&self.project_root, &self.limits)?;
-        let (entries, _gaps) = reader.list_files(false)?;
+        let (entries, mut gaps) = reader.list_files(false)?;
         let paths: BTreeSet<String> = entries
             .into_iter()
             .map(|entry| entry.relative_path.as_str().to_owned())
@@ -285,6 +327,7 @@ impl CheckerDiscovery {
                     binary: "cargo",
                     args: vec![
                         "clippy".to_owned(),
+                        "--locked".to_owned(),
                         "--all-targets".to_owned(),
                         "--message-format=json".to_owned(),
                     ],
@@ -302,7 +345,11 @@ impl CheckerDiscovery {
                         language: "Rust",
                         relative_cwd: ".",
                         binary: "cargo",
-                        args: vec!["test".to_owned(), "--no-fail-fast".to_owned()],
+                        args: vec![
+                            "test".to_owned(),
+                            "--locked".to_owned(),
+                            "--no-fail-fast".to_owned(),
+                        ],
                         parser: ParserKind::RustTest,
                         mutates: false,
                     },
@@ -397,17 +444,14 @@ impl CheckerDiscovery {
         }
 
         // Shell scripts
-        let shell_files: Vec<String> = paths
-            .iter()
-            .filter(|path| {
-                Path::new(path)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
-            })
-            .take(200)
-            .cloned()
-            .collect();
-        if !shell_files.is_empty() {
+        let (shell_batches, mut shell_gaps) = shellcheck_batches(paths.iter().filter_map(|path| {
+            Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
+                .then(|| path.clone())
+        }));
+        gaps.append(&mut shell_gaps);
+        for shell_files in shell_batches {
             let mut args = vec!["--format=json".to_owned(), "--".to_owned()];
             args.extend(shell_files);
             self.try_add_plan(
@@ -432,6 +476,15 @@ impl CheckerDiscovery {
             skipped.retain(|skip| allowed.contains(skip.id.as_str()));
         }
 
+        Ok((plans, skipped, gaps))
+    }
+
+    /// Inspect `project_root` and return runnable checkers plus unavailable checker records.
+    pub fn discover(
+        &self,
+        options: &DiscoveryOptions,
+    ) -> Result<(Vec<CheckerPlan>, Vec<SkippedCheck>), InsightError> {
+        let (plans, skipped, _gaps) = self.discover_with_gaps(options)?;
         Ok((plans, skipped))
     }
 
@@ -452,6 +505,7 @@ impl CheckerDiscovery {
         let boundary = WorkspaceBoundary::new(&self.project_root)?;
         let confined_root = ConfinedRoot::open(&self.project_root)?;
         let checker_handle = ResourceHandleId::new(CHECKER_PROGRAM_HANDLE)?;
+        let cargo_target = create_private_temp_dir()?;
 
         // Execute mutating checkers sequentially first so non-mutating checkers observe settled files.
         'passes: for is_mutating_pass in [true, false] {
@@ -479,6 +533,20 @@ impl CheckerDiscovery {
                 req.allow_subprocess = true;
                 req.timeout = self.limits.command_timeout;
                 req.max_capture_bytes = self.limits.max_capture_bytes;
+                if Path::new(&plan.executable)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case("cargo"))
+                {
+                    if !req.args.iter().any(|arg| arg == "--locked") {
+                        req.args.push("--locked".to_owned());
+                    }
+                    req.extra_env.push((
+                        "CARGO_TARGET_DIR".to_owned(),
+                        cargo_target.path().to_string_lossy().into_owned(),
+                    ));
+                    req.read_write_paths.push(cargo_target.path().to_path_buf());
+                }
 
                 let outcome = self.executor.execute(req, cancel.clone()).await?;
                 let parse_outcome = DiagnosticParser::parse_checked(
@@ -658,4 +726,45 @@ fn resolve_confined_checker_cwd(
     }
     let contained = boundary.resolve(Path::new(rel.as_str()))?;
     Ok(contained.absolute)
+}
+
+#[cfg(test)]
+mod discovery_regression_tests {
+    use super::*;
+
+    #[test]
+    fn cleanse_discovery_gaps_prevent_clean() {
+        let report = CleanseDiagnosticReport {
+            checks: vec![CleanseCheckResult {
+                id: "shell-shellcheck".to_owned(),
+                label: "ShellCheck".to_owned(),
+                language: "Shell".to_owned(),
+                cwd: ".".to_owned(),
+                command: "shellcheck -- a.sh".to_owned(),
+                exit_code: Some(0),
+                execution_state: CheckerExecutionState::Exited,
+                truncated: false,
+                parse_incomplete: false,
+                incomplete_reason: None,
+                diagnostics: Vec::new(),
+                duration_ms: 1,
+            }],
+            diagnostics: Vec::new(),
+            skipped: Vec::new(),
+            incomplete_reasons: vec!["confined walk limited: MaxEntries".to_owned()],
+        };
+        assert!(!report.is_verified_clean());
+    }
+
+    #[test]
+    fn cleanse_shell_batches_cover_every_discovered_script() {
+        let paths: Vec<String> = (0..350)
+            .map(|idx| format!("scripts/check-{idx:03}.sh"))
+            .collect();
+        let (batches, gaps) = shellcheck_batches(paths.clone());
+        assert!(gaps.is_empty());
+        assert!(batches.len() > 1);
+        let flattened: Vec<String> = batches.into_iter().flatten().collect();
+        assert_eq!(flattened, paths);
+    }
 }

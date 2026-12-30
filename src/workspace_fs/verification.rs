@@ -2,15 +2,15 @@
 //! manifests, lockfiles, shell scripts, and tool configurations (`.cargo/config.toml`, linters,
 //! formatters, type-checkers) while refusing credentials and denied build/VCS directories.
 
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 use oms_contracts::RelativeResourcePath;
 use oms_sdk::{HostFsListRequest, SdkError};
 use sha2::{Digest, Sha256};
 
 use super::{
-    BrokeredWorkspaceReader, CheckedReadError, DENIED_DIRS, LOCKFILES, WorkspaceFileEntry,
-    WorkspaceSnapshot, hex_nibble, is_indexed_source_or_manifest, is_sensitive_or_credential_path,
+    BrokeredWorkspaceReader, CheckedReadError, DENIED_DIRS, WorkspaceFileEntry, hex_nibble,
+    is_sensitive_or_credential_path,
 };
 use crate::{caps::require_fs_list, limits::MAX_LIST_ENTRIES_PER_DIR};
 
@@ -20,6 +20,8 @@ use crate::{caps::require_fs_list, limits::MAX_LIST_ENTRIES_PER_DIR};
 pub struct VerificationInputSnapshot {
     /// Workspace-relative path -> lowercase hex SHA-256 digest of exact raw file bytes.
     pub files: BTreeMap<String, String>,
+    /// Workspace-relative path -> exact raw bytes captured for immutable checker execution.
+    pub raw_files: BTreeMap<String, Vec<u8>>,
     /// Non-fatal coverage gaps encountered across source and verification-input scans.
     pub gaps: Vec<String>,
     /// Deterministic SHA-256 revision covering all verification inputs and gaps.
@@ -28,111 +30,19 @@ pub struct VerificationInputSnapshot {
     pub revision_incomplete: bool,
 }
 
-/// Return `true` when `rel_path` is a lockfile, tool configuration, manifest, shell script, or
-/// source file that can affect verification checker outcomes and must be hashed into verification
-/// revisions (never matching credential files or denied directories).
+/// Return `true` when `rel_path` is a checker-visible regular input eligible for the immutable
+/// verification snapshot. Credentials and files beneath denied build/VCS directories are excluded.
 pub fn is_verification_input_file(rel_path: &str) -> bool {
     if rel_path.is_empty() || is_sensitive_or_credential_path(rel_path) {
         return false;
     }
     let segments: Vec<&str> = rel_path.split('/').collect();
-    let Some((file_name, parent_dirs)) = segments.split_last() else {
+    let Some((_file_name, parent_dirs)) = segments.split_last() else {
         return false;
     };
-    for dir in parent_dirs {
-        if DENIED_DIRS.contains(dir) {
-            return false;
-        }
-    }
-    if LOCKFILES.contains(file_name) || is_tool_config_path(rel_path, file_name) {
-        return true;
-    }
-    if is_indexed_source_or_manifest(rel_path) {
-        return true;
-    }
-    Path::new(file_name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
+    !parent_dirs.iter().any(|dir| DENIED_DIRS.contains(dir))
 }
 
-fn is_tool_config_path(rel_path: &str, file_name: &str) -> bool {
-    if rel_path == ".cargo/config.toml"
-        || rel_path == ".cargo/config"
-        || rel_path.ends_with("/.cargo/config.toml")
-        || rel_path.ends_with("/.cargo/config")
-    {
-        return true;
-    }
-    if matches!(
-        file_name,
-        "Cargo.toml"
-            | "rust-toolchain.toml"
-            | "rust-toolchain"
-            | "clippy.toml"
-            | ".clippy.toml"
-            | "rustfmt.toml"
-            | ".rustfmt.toml"
-            | "deny.toml"
-            | "Cross.toml"
-            | "taplo.toml"
-            | "oms-module.toml"
-            | "package.json"
-            | "biome.json"
-            | "biome.jsonc"
-            | "deno.json"
-            | "deno.jsonc"
-            | "bunfig.toml"
-            | ".nvmrc"
-            | ".node-version"
-            | "pyproject.toml"
-            | "ruff.toml"
-            | ".ruff.toml"
-            | "mypy.ini"
-            | ".mypy.ini"
-            | "pyrightconfig.json"
-            | "pytest.ini"
-            | "setup.cfg"
-            | "setup.py"
-            | "tox.ini"
-            | ".flake8"
-            | ".python-version"
-            | "constraints.txt"
-            | "requirements.txt"
-            | "go.mod"
-            | "go.work"
-            | ".golangci.yml"
-            | ".golangci.yaml"
-            | ".golangci.toml"
-            | ".golangci.json"
-            | ".shellcheckrc"
-            | ".editorconfig"
-            | "Makefile"
-            | "GNUmakefile"
-            | "Justfile"
-            | "justfile"
-    ) {
-        return true;
-    }
-    let lower = file_name.to_ascii_lowercase();
-    let ext = Path::new(&lower)
-        .extension()
-        .and_then(|val| val.to_str())
-        .unwrap_or("");
-    ((lower.starts_with("tsconfig") || lower.starts_with("jsconfig")) && ext == "json")
-        || lower.starts_with("eslint.config.")
-        || lower.starts_with(".eslintrc")
-        || lower.starts_with(".prettierrc")
-        || lower.starts_with("prettier.config.")
-        || lower.starts_with("vitest.config.")
-        || lower.starts_with("jest.config.")
-        || lower.starts_with("babel.config.")
-        || lower.starts_with(".babelrc")
-        || lower.starts_with("vite.config.")
-        || lower.starts_with("webpack.config.")
-        || lower.starts_with("next.config.")
-        || (lower.starts_with("requirements") && ext == "txt")
-}
 
 /// Compute a deterministic SHA-256 verification revision over raw file digests and coverage gaps.
 pub fn compute_verification_revision(
@@ -161,23 +71,15 @@ pub fn compute_verification_revision(
 }
 
 impl BrokeredWorkspaceReader<'_> {
-    /// Hash every verification-relevant workspace input (source files, manifests, lockfiles, tool
-    /// configuration files including `.cargo/config.toml` and dotfile configs, and shell scripts)
-    /// into a deterministic [`VerificationInputSnapshot`].
+    /// Capture every checker-visible regular input as one bounded raw-byte snapshot, including
+    /// binary and ordinary fixture files, and hash exactly the captured path/byte set.
     pub async fn load_verification_inputs(
         &self,
         anchor: &RelativeResourcePath,
-        snapshot: &WorkspaceSnapshot,
     ) -> Result<VerificationInputSnapshot, SdkError> {
-        let (entries, mut extra_gaps) = self.list_verification_input_files(anchor).await?;
-        let mut gaps = snapshot.gaps.clone();
-        gaps.append(&mut extra_gaps);
-
+        let (entries, mut gaps) = self.list_verification_input_files(anchor).await?;
         let mut digests = BTreeMap::new();
-        for (path, loaded) in &snapshot.files {
-            digests.insert(path.clone(), loaded.raw_digest.clone());
-        }
-
+        let mut raw_files = BTreeMap::new();
         let mut total_extra_bytes = 0usize;
         let mut oversized = 0usize;
         let mut unreadable = 0usize;
@@ -185,15 +87,6 @@ impl BrokeredWorkspaceReader<'_> {
 
         for entry in entries {
             let key = entry.relative_path.as_str();
-            if let Some(loaded) = snapshot.files.get(key) {
-                if loaded.byte_size != entry.byte_size {
-                    return Err(SdkError::FenceConflict(format!(
-                        "verification input `{key}` changed size during snapshot ({} -> {} bytes)",
-                        loaded.byte_size, entry.byte_size
-                    )));
-                }
-                continue;
-            }
             if entry.byte_size > max_file_u64 {
                 oversized = oversized.saturating_add(1);
                 continue;
@@ -226,6 +119,7 @@ impl BrokeredWorkspaceReader<'_> {
                     total_extra_bytes = total_extra_bytes
                         .saturating_add(usize::try_from(raw.byte_size).unwrap_or(usize::MAX));
                     digests.insert(key.to_owned(), raw.raw_digest);
+                    raw_files.insert(key.to_owned(), raw.bytes);
                 }
                 Err(CheckedReadError::TruncatedOrOversized(detail)) => {
                     return Err(SdkError::FenceConflict(format!(
@@ -260,10 +154,11 @@ impl BrokeredWorkspaceReader<'_> {
                 "{unreadable} unreadable verification input(s) omitted"
             ));
         }
-        let revision_incomplete = snapshot.revision_incomplete || !gaps.is_empty();
+        let revision_incomplete = !gaps.is_empty();
         let revision = compute_verification_revision(&digests, &gaps);
         Ok(VerificationInputSnapshot {
             files: digests,
+            raw_files,
             gaps,
             revision,
             revision_incomplete,
@@ -280,7 +175,7 @@ impl BrokeredWorkspaceReader<'_> {
         let mut gaps = Vec::new();
         let mut depth_capped = false;
 
-        while let Some((dir_path, depth)) = stack.pop() {
+        'walk: while let Some((dir_path, depth)) = stack.pop() {
             if self.ctx.cancel.is_cancelled() {
                 return Err(SdkError::Cancelled(
                     "verification input listing cancelled".to_owned(),
@@ -306,6 +201,7 @@ impl BrokeredWorkspaceReader<'_> {
                 ));
             }
             let mut subdirs = Vec::new();
+            let mut sensitive_omissions = 0usize;
             for item in listing.entries {
                 if item.is_dir && DENIED_DIRS.contains(&item.name.as_str()) {
                     continue;
@@ -316,6 +212,7 @@ impl BrokeredWorkspaceReader<'_> {
                     format!("{}/{}", dir_path.as_str(), item.name)
                 };
                 let Ok(rel_path) = RelativeResourcePath::parse(&joined) else {
+                    gaps.push(format!("invalid verification path omitted beneath `{}`", dir_path.as_str()));
                     continue;
                 };
                 if item.is_dir {
@@ -327,6 +224,10 @@ impl BrokeredWorkspaceReader<'_> {
                     }
                     continue;
                 }
+                if is_sensitive_or_credential_path(rel_path.as_str()) {
+                    sensitive_omissions = sensitive_omissions.saturating_add(1);
+                    continue;
+                }
                 if !is_verification_input_file(rel_path.as_str()) {
                     continue;
                 }
@@ -335,13 +236,18 @@ impl BrokeredWorkspaceReader<'_> {
                         "verification input file cap reached at {}",
                         self.limits.max_files
                     ));
-                    stack.clear();
-                    break;
+                    break 'walk;
                 }
                 entries.push(WorkspaceFileEntry {
                     relative_path: rel_path,
                     byte_size: item.byte_size,
                 });
+            }
+            if sensitive_omissions > 0 {
+                gaps.push(format!(
+                    "{sensitive_omissions} sensitive checker-visible input(s) omitted beneath `{}`",
+                    dir_path.as_str()
+                ));
             }
             subdirs.sort_by(|left, right| right.0.as_str().cmp(left.0.as_str()));
             stack.extend(subdirs);

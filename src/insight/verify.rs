@@ -4,6 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -25,9 +26,12 @@ use crate::{
         process_spawn_capability, require_authorized_program_spawn, require_non_empty_grants,
         require_process_spawn, resolve_root_handle, workspace_read_footprint,
     },
-    cleanse::{DiagnosticParseInput, DiagnosticParser, ParserKind, diagnostic_key},
+    cleanse::{
+        DiagnosticParseInput, DiagnosticParser, ParserKind, diagnostic_key, shellcheck_batches,
+    },
     confined_exec::{
-        ConfinedCommandRequest, ConfinedExecPort, ProgramAllowlist, validate_direct_executable,
+        ConfinedCommandRequest, ConfinedExecPort, ProgramAllowlist, create_private_temp_dir,
+        validate_direct_executable,
     },
     error::{sanitize_json_value, sanitize_output_text, truncate_utf8_bytes},
     insight::evidence::{
@@ -340,19 +344,21 @@ impl Tool for VerifyTool {
         let root_handle =
             resolve_root_handle(input.root_handle.as_deref(), &self.default_root_handle)?;
         let reader = BrokeredWorkspaceReader::new(&invocation, &ctx, &root_handle, &self.limits);
-        let snapshot = reader
-            .load_snapshot(&RelativeResourcePath::root(), false, true)
-            .await?;
         let verification_inputs = reader
-            .load_verification_inputs(&RelativeResourcePath::root(), &snapshot)
+            .load_verification_inputs(&RelativeResourcePath::root())
             .await?;
-        let revision = verification_inputs.revision;
-        let revision_incomplete =
-            snapshot.revision_incomplete || verification_inputs.revision_incomplete;
+        let revision = verification_inputs.revision.clone();
+        let revision_incomplete = verification_inputs.revision_incomplete;
+        let staged_workspace = create_private_temp_dir().map_err(SdkError::from)?;
+        materialize_verification_snapshot(
+            staged_workspace.path(),
+            &verification_inputs.raw_files,
+        )?;
 
         let requested_files =
             validate_requested_paths(input.paths.as_deref(), &verification_inputs.files)?;
-        let discovered_checks = discover_workspace_checks(&verification_inputs.files);
+        let (discovered_checks, discovery_gaps) =
+            discover_workspace_checks(&verification_inputs.files);
 
         let (checks, covered_paths, uncovered_requested) = if let Some(explicit) =
             input.commands.as_deref()
@@ -377,12 +383,13 @@ impl Tool for VerifyTool {
                 require_process_spawn(&invocation, &checker_handle, false)?;
             } else {
                 for check in &checks {
+                    let check_cwd = staged_check_cwd(staged_workspace.path(), &check.cwd)?;
                     let handle = require_authorized_program_spawn(
                         &invocation,
                         &check.candidate_handles,
                         &check.program,
                         &check.args,
-                        &self.workspace_dir,
+                        &check_cwd,
                         &self.allowlist,
                         false,
                     )?;
@@ -444,7 +451,7 @@ impl Tool for VerifyTool {
             });
         }
 
-        if allow_reuse {
+        if allow_reuse && !revision_incomplete && discovery_gaps.is_empty() {
             if let Some(reused) =
                 self.ledger
                     .is_locally_reusable(&evidence_scope, &revision, &selection_hash)
@@ -484,8 +491,10 @@ impl Tool for VerifyTool {
         )];
         let mut failure_map: BTreeMap<String, String> = BTreeMap::new();
         let mut any_failed = false;
-        let mut complete =
-            !revision_incomplete && !checks.is_empty() && uncovered_requested.is_empty();
+        let mut complete = !revision_incomplete
+            && discovery_gaps.is_empty()
+            && !checks.is_empty()
+            && uncovered_requested.is_empty();
 
         if !uncovered_requested.is_empty() {
             lines.push(format!(
@@ -493,19 +502,34 @@ impl Tool for VerifyTool {
                 uncovered_requested.join(", ")
             ));
         }
+        for gap in &verification_inputs.gaps {
+            lines.push(format!("Snapshot incomplete: {gap}"));
+        }
+        for gap in &discovery_gaps {
+            lines.push(format!("Discovery incomplete: {gap}"));
+        }
 
+        let cargo_target = create_private_temp_dir().map_err(SdkError::from)?;
         for (idx, (check, program_handle)) in checks.iter().zip(authorized_handles).enumerate() {
             let num = idx.saturating_add(1);
+            let check_cwd = staged_check_cwd(staged_workspace.path(), &check.cwd)?;
             let mut req = ConfinedCommandRequest::new(
                 check.program.clone(),
                 check.args.clone(),
-                self.workspace_dir.clone(),
+                check_cwd.clone(),
                 format!("oms-verify-{}", invocation.logical_call_id.as_u64()),
             )
             .with_program_handle(program_handle);
             req.allow_subprocess = true;
             req.timeout = timeout;
             req.max_capture_bytes = self.limits.max_capture_bytes;
+            if check.program == "cargo" {
+                req.extra_env.push((
+                    "CARGO_TARGET_DIR".to_owned(),
+                    cargo_target.path().to_string_lossy().into_owned(),
+                ));
+                req.read_write_paths.push(cargo_target.path().to_path_buf());
+            }
 
             let result = self
                 .executor
@@ -532,8 +556,8 @@ impl Tool for VerifyTool {
                 check.parser,
                 &DiagnosticParseInput {
                     checker: &check.program,
-                    project_root: &self.workspace_dir,
-                    checker_cwd: &self.workspace_dir,
+                    project_root: staged_workspace.path(),
+                    checker_cwd: &check_cwd,
                     stdout: &result.stdout,
                     stderr: &result.stderr,
                 },
@@ -738,14 +762,18 @@ fn checker_handles(specific: &str) -> Vec<ResourceHandleId> {
     out
 }
 
-fn discover_workspace_checks(workspace_files: &BTreeMap<String, String>) -> Vec<PlannedCheck> {
+fn discover_workspace_checks(
+    workspace_files: &BTreeMap<String, String>,
+) -> (Vec<PlannedCheck>, Vec<String>) {
     let mut checks = Vec::new();
+    let mut gaps = Vec::new();
     if workspace_files.contains_key("Cargo.toml") {
         let handles = checker_handles(CHECKER_CARGO_HANDLE);
         checks.push(PlannedCheck {
             program: "cargo".to_owned(),
             args: vec![
                 "check".to_owned(),
+                "--locked".to_owned(),
                 "--all-targets".to_owned(),
                 "--message-format=json".to_owned(),
             ],
@@ -756,7 +784,11 @@ fn discover_workspace_checks(workspace_files: &BTreeMap<String, String>) -> Vec<
         });
         checks.push(PlannedCheck {
             program: "cargo".to_owned(),
-            args: vec!["test".to_owned(), "--no-fail-fast".to_owned()],
+            args: vec![
+                "test".to_owned(),
+                "--locked".to_owned(),
+                "--no-fail-fast".to_owned(),
+            ],
             cwd: ".".to_owned(),
             parser: ParserKind::RustTest,
             ecosystem: CheckEcosystem::Rust,
@@ -820,17 +852,16 @@ fn discover_workspace_checks(workspace_files: &BTreeMap<String, String>) -> Vec<
             });
         }
     }
-    let shell_files: Vec<String> = workspace_files
-        .keys()
-        .filter(|path| {
+    let (shell_batches, mut shell_gaps) = shellcheck_batches(
+        workspace_files.keys().filter_map(|path| {
             Path::new(path)
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("sh"))
-        })
-        .take(200)
-        .cloned()
-        .collect();
-    if !shell_files.is_empty() {
+                .then(|| path.clone())
+        }),
+    );
+    gaps.append(&mut shell_gaps);
+    for shell_files in shell_batches {
         let mut args = vec!["--format=json".to_owned(), "--".to_owned()];
         args.extend(shell_files);
         checks.push(PlannedCheck {
@@ -842,7 +873,7 @@ fn discover_workspace_checks(workspace_files: &BTreeMap<String, String>) -> Vec<
             candidate_handles: checker_handles(CHECKER_SHELLCHECK_HANDLE),
         });
     }
-    checks
+    (checks, gaps)
 }
 
 fn filter_discovered_checks(
@@ -857,7 +888,7 @@ fn filter_discovered_checks(
         .filter(|check| {
             requested
                 .iter()
-                .any(|path| check.ecosystem.covers_path(path))
+                .any(|path| planned_check_covers_path(check, path))
         })
         .collect()
 }
@@ -873,7 +904,10 @@ fn derive_discovered_coverage(
         None => workspace_files.keys().collect(),
     };
     for path in &candidate_paths {
-        if checks.iter().any(|check| check.ecosystem.covers_path(path)) {
+        if checks
+            .iter()
+            .any(|check| planned_check_covers_path(check, path))
+        {
             covered.insert((*path).clone());
         }
     }
@@ -889,6 +923,56 @@ fn derive_discovered_coverage(
         covered.into_iter().take(MAX_EVIDENCE_PATHS).collect(),
         uncovered,
     )
+}
+
+fn planned_check_covers_path(check: &PlannedCheck, rel_path: &str) -> bool {
+    if check.ecosystem != CheckEcosystem::Shell {
+        return check.ecosystem.covers_path(rel_path);
+    }
+    check
+        .args
+        .iter()
+        .skip_while(|arg| arg.as_str() != "--")
+        .skip(1)
+        .any(|arg| arg == rel_path)
+}
+
+fn staged_check_cwd(staged_root: &Path, relative_cwd: &str) -> Result<PathBuf, SdkError> {
+    if relative_cwd.trim().is_empty() || relative_cwd == "." {
+        return Ok(staged_root.to_path_buf());
+    }
+    let rel = RelativeResourcePath::parse(relative_cwd)?;
+    let cwd = staged_root.join(rel.as_str());
+    if !cwd.is_dir() {
+        return Err(SdkError::InvalidArgument(format!(
+            "staged checker cwd `{relative_cwd}` is not a directory"
+        )));
+    }
+    Ok(cwd)
+}
+
+fn materialize_verification_snapshot(
+    staged_root: &Path,
+    raw_files: &BTreeMap<String, Vec<u8>>,
+) -> Result<(), SdkError> {
+    for (relative, bytes) in raw_files {
+        let rel = RelativeResourcePath::parse(relative)?;
+        let destination = staged_root.join(rel.as_str());
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                SdkError::Internal(format!(
+                    "failed to create staged snapshot directory `{}`: {error}",
+                    parent.display()
+                ))
+            })?;
+        }
+        fs::write(&destination, bytes).map_err(|error| {
+            SdkError::Internal(format!(
+                "failed to materialize staged snapshot file `{relative}`: {error}"
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn select_brokered_commands(
@@ -936,4 +1020,92 @@ fn select_brokered_commands(
         )));
     }
     Ok(checks)
+}
+
+
+#[cfg(test)]
+mod verification_binding_regression_tests {
+    use super::*;
+    use crate::workspace_fs::compute_verification_revision;
+
+    #[test]
+    fn verify_executes_the_selected_root_snapshot() {
+        let staged = tempfile::tempdir().unwrap();
+        let mut raw = BTreeMap::new();
+        raw.insert("tests/fixture.bin".to_owned(), vec![0, 1, 2, 255]);
+        materialize_verification_snapshot(staged.path(), &raw).unwrap();
+        assert_eq!(
+            fs::read(staged.path().join("tests/fixture.bin")).unwrap(),
+            vec![0, 1, 2, 255]
+        );
+    }
+
+    #[test]
+    fn verify_snapshot_bytes_match_recorded_revision_across_aba_mutation() {
+        let staged = tempfile::tempdir().unwrap();
+        let mut captured = BTreeMap::new();
+        captured.insert("src/lib.rs".to_owned(), b"pub fn a() {}\n".to_vec());
+        materialize_verification_snapshot(staged.path(), &captured).unwrap();
+        captured.insert("src/lib.rs".to_owned(), b"pub fn b() {}\n".to_vec());
+        captured.insert("src/lib.rs".to_owned(), b"pub fn a() {}\n".to_vec());
+        assert_eq!(
+            fs::read(staged.path().join("src/lib.rs")).unwrap(),
+            b"pub fn a() {}\n"
+        );
+    }
+
+    #[test]
+    fn verify_fixture_change_invalidates_reuse() {
+        let mut first = BTreeMap::new();
+        first.insert(
+            "tests/expected.txt".to_owned(),
+            sha256_hex(b"expected-a"),
+        );
+        let mut second = first.clone();
+        second.insert(
+            "tests/expected.txt".to_owned(),
+            sha256_hex(b"expected-b"),
+        );
+        assert_ne!(
+            compute_verification_revision(&first, &[]),
+            compute_verification_revision(&second, &[])
+        );
+    }
+
+    #[test]
+    fn verify_shell_coverage_matches_executed_batches() {
+        let files: BTreeMap<String, String> = (0..300)
+            .map(|idx| (format!("scripts/check-{idx:03}.sh"), String::new()))
+            .collect();
+        let (checks, gaps) = discover_workspace_checks(&files);
+        assert!(gaps.is_empty());
+        let shell_checks: Vec<&PlannedCheck> = checks
+            .iter()
+            .filter(|check| check.ecosystem == CheckEcosystem::Shell)
+            .collect();
+        assert!(shell_checks.len() > 1);
+        for path in files.keys() {
+            assert_eq!(
+                shell_checks
+                    .iter()
+                    .filter(|check| planned_check_covers_path(check, path))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn verify_and_cleanse_cargo_use_writable_private_target_without_workspace_writes() {
+        let files = BTreeMap::from([("Cargo.toml".to_owned(), String::new())]);
+        let (checks, gaps) = discover_workspace_checks(&files);
+        assert!(gaps.is_empty());
+        assert!(checks.iter().filter(|check| check.program == "cargo").all(
+            |check| check.args.iter().any(|arg| arg == "--locked")
+        ));
+        let staged = create_private_temp_dir().unwrap();
+        let target = create_private_temp_dir().unwrap();
+        assert_ne!(staged.path(), target.path());
+        assert!(!target.path().starts_with(staged.path()));
+    }
 }

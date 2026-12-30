@@ -33,6 +33,9 @@ const MAX_SLICE_DEPENDENCIES: usize = 256;
 /// Hard upper bound on caller reference lines inspected by `slice` and `impact`.
 const MAX_REFERENCE_HITS: usize = 256;
 
+/// Hard upper bound on explicit inspect ranges accepted by one slice request.
+const MAX_SLICE_RANGES: usize = 32;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SliceInput {
@@ -96,7 +99,7 @@ impl Tool for SliceTool {
                         "items": { "type": "string", "enum": ["types", "constants", "dependencies", "callers"] }
                     },
                     "inspect": { "type": "boolean" },
-                    "ranges": { "type": "array", "items": { "type": "string" } },
+                    "ranges": { "type": "array", "maxItems": MAX_SLICE_RANGES, "items": { "type": "string" } },
                     "callers": { "type": "array", "items": { "type": "string" } },
                     "root_handle": { "type": "string" }
                 },
@@ -131,6 +134,15 @@ impl Tool for SliceTool {
                 "`ranges` and `callers` require `inspect: true`".to_owned(),
             ));
         }
+        if input
+            .ranges
+            .as_ref()
+            .is_some_and(|ranges| ranges.len() > MAX_SLICE_RANGES)
+        {
+            return Err(SdkError::InvalidArgument(format!(
+                "`ranges` accepts at most {MAX_SLICE_RANGES} entries"
+            )));
+        }
 
         let budget = input.budget.unwrap_or(3_000).clamp(64, 16_000);
         let depth = input.depth.unwrap_or(1).min(4);
@@ -155,6 +167,8 @@ impl Tool for SliceTool {
 
         let mut rows = Vec::new();
         let mut gaps = graph.gaps.clone();
+        let mut retained_excerpt_bytes = 0usize;
+        let excerpt_byte_cap = self.limits.max_output_bytes.min(budget.saturating_mul(8));
 
         // Target excerpt
         if let Some(file) = graph.files.get(&target.file) {
@@ -201,8 +215,25 @@ impl Tool for SliceTool {
                         "invalid range bounds in `{spec}`"
                     )));
                 }
-                rows.push(format!("range {rel_raw}:{start_line}-{end_line}"));
-                append_numbered_excerpt(&mut rows, &file.text, start_line, end_line, None);
+                let heading = format!("range {rel_raw}:{start_line}-{end_line}");
+                let heading_bytes = heading.len().saturating_add(1);
+                if retained_excerpt_bytes.saturating_add(heading_bytes) > excerpt_byte_cap {
+                    gaps.push("explicit range excerpt byte budget reached".to_owned());
+                    break;
+                }
+                retained_excerpt_bytes = retained_excerpt_bytes.saturating_add(heading_bytes);
+                rows.push(heading);
+                if append_numbered_excerpt_bounded(
+                    &mut rows,
+                    &file.text,
+                    start_line,
+                    end_line,
+                    &mut retained_excerpt_bytes,
+                    excerpt_byte_cap,
+                ) {
+                    gaps.push("explicit range excerpt byte budget reached".to_owned());
+                    break;
+                }
             }
         }
 
@@ -552,6 +583,34 @@ fn append_numbered_excerpt(
     }
 }
 
+fn append_numbered_excerpt_bounded(
+    rows: &mut Vec<String>,
+    text: &str,
+    start_line: usize,
+    end_line: usize,
+    retained_bytes: &mut usize,
+    byte_cap: usize,
+) -> bool {
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx.saturating_add(1);
+        if line_no < start_line || line_no > end_line {
+            continue;
+        }
+        let projected = line_no
+            .to_string()
+            .len()
+            .saturating_add(2)
+            .saturating_add(line.len())
+            .saturating_add(1);
+        if retained_bytes.saturating_add(projected) > byte_cap {
+            return true;
+        }
+        *retained_bytes = retained_bytes.saturating_add(projected);
+        rows.push(format!("{line_no}: {line}"));
+    }
+    false
+}
+
 fn detect_contract_boundaries(path: &str, text: &str, is_test: bool) -> Vec<&'static str> {
     if is_test {
         return Vec::new();
@@ -580,4 +639,27 @@ fn detect_contract_boundaries(path: &str, text: &str, is_test: bool) -> Vec<&'st
         tags.push("public API");
     }
     tags
+}
+
+#[cfg(test)]
+mod slice_regression_tests {
+    use super::*;
+
+    #[test]
+    fn slice_repeated_ranges_are_bounded_before_row_allocation() {
+        let text = "0123456789abcdef\n".repeat(1_000);
+        let mut rows = Vec::new();
+        let mut retained = 0usize;
+        let truncated = append_numbered_excerpt_bounded(
+            &mut rows,
+            &text,
+            1,
+            usize::MAX,
+            &mut retained,
+            256,
+        );
+        assert!(truncated);
+        assert!(retained <= 256);
+        assert!(rows.len() < 1_000);
+    }
 }

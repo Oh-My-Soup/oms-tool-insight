@@ -157,7 +157,7 @@ async fn stale_epoch_precedes_fail_closed_capability_result() {
         lease_epoch: LeaseEpoch::new(9),
         policy_epoch: PolicyEpoch::initial(),
         capability_epoch: CapabilityEpoch::initial(),
-    });
+    }).unwrap();
 
     let result = writer
         .fs_write_cas(request(
@@ -320,4 +320,55 @@ async fn open_single_rejects_symlink_root_and_fifo_root_without_blocking() {
             "expected WorkspaceEscape for symlink-to-FIFO root, got {link_fifo_res:?}"
         );
     }
+}
+
+#[test]
+fn epoch_update_waits_for_inflight_mutation_and_fences_later_mutations() {
+    let workspace = tempfile::tempdir().unwrap();
+    let root_handle = ResourceHandleId::new(DEFAULT_ROOT_HANDLE).unwrap();
+    let writer = Arc::new(writer(workspace.path(), &root_handle));
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder = {
+        let writer = Arc::clone(&writer);
+        thread::spawn(move || {
+            let entry = writer.roots.values().next().unwrap();
+            let _guard = entry.root_lock.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        })
+    };
+    locked_rx.recv().unwrap();
+
+    let advanced = EpochSnapshot {
+        lease_epoch: LeaseEpoch::new(2),
+        policy_epoch: PolicyEpoch::initial(),
+        capability_epoch: CapabilityEpoch::initial(),
+    };
+    let (started_tx, started_rx) = mpsc::channel();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let updater = {
+        let writer = Arc::clone(&writer);
+        thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            writer.update_expected_epochs(advanced).unwrap();
+            finished_tx.send(()).unwrap();
+        })
+    };
+    started_rx.recv().unwrap();
+    assert!(finished_rx.try_recv().is_err());
+    release_tx.send(()).unwrap();
+    finished_rx.recv().unwrap();
+    holder.join().unwrap();
+    updater.join().unwrap();
+
+    assert!(matches!(
+        ConfinedRootCasWriter::validate_epochs(
+            writer.expected_epochs.as_ref(),
+            LeaseEpoch::initial(),
+            PolicyEpoch::initial(),
+            CapabilityEpoch::initial(),
+        ),
+        Err(SdkError::StaleEpoch(_))
+    ));
 }

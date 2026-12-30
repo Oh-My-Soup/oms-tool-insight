@@ -40,10 +40,10 @@ pub use caps::{
     secret_use_capability,
 };
 pub use confined_exec::{
-    BrokeredExecutable, ConfinedCommandRequest, ConfinedCommandResult, ConfinedExecPort,
-    ExecutableArgPolicy, OmsConfinedExecutor, ProgramAllowlist, confined_resource_limits,
-    is_forbidden_extra_env_key, resolve_executable_outside_workspace, validate_direct_executable,
-    validate_finite_rlimits,
+    BrokeredExecutable, CapturedStreamIdentity, ConfinedCommandRequest, ConfinedCommandResult,
+    ConfinedExecPort, ExecutableArgPolicy, OmsConfinedExecutor, ProgramAllowlist,
+    confined_resource_limits, is_forbidden_extra_env_key, resolve_executable_outside_workspace,
+    validate_direct_executable, validate_finite_rlimits,
 };
 pub use error::{
     InsightError, REDACTED_MARKER, sanitize_json_value, sanitize_output_text, scrub_secrets,

@@ -161,13 +161,13 @@ impl CleanseOrchestrator {
                 outcomes: Vec::new(),
             });
         }
-        let (plans, skipped) = discovery.discover(options)?;
+        let (plans, skipped, discovery_gaps) = discovery.discover_with_gaps(options)?;
         if plans.is_empty() {
             let mut report = CleanseDiagnosticReport {
                 checks: Vec::new(),
                 diagnostics: Vec::new(),
                 skipped,
-                incomplete_reasons: Vec::new(),
+                incomplete_reasons: discovery_gaps,
             };
             report.ensure_skipped_reasons_recorded();
             return Ok(CleanseLoopResult {
@@ -177,7 +177,18 @@ impl CleanseOrchestrator {
                 outcomes: Vec::new(),
             });
         }
-        self.run_plans(discovery, &plans, skipped, cancel).await
+        let mut result = self.run_plans(discovery, &plans, skipped, cancel).await?;
+        for gap in discovery_gaps {
+            if !result.report.incomplete_reasons.contains(&gap) {
+                result.report.incomplete_reasons.push(gap);
+            }
+        }
+        if result.status == CleanseRunStatus::Clean
+            && !result.report.incomplete_reasons.is_empty()
+        {
+            result.status = CleanseRunStatus::Stalled;
+        }
+        Ok(result)
     }
 
     /// Execute explicit checker `plans`, repair findings in parallel across disjoint files, and

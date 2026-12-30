@@ -149,6 +149,26 @@ impl ConfinedCommandRequest {
     }
 }
 
+/// Non-reversible identity of one raw captured byte stream, computed before UTF-8 conversion or
+/// output sanitization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedStreamIdentity {
+    /// Lowercase SHA-256 digest of the complete captured raw bytes.
+    pub sha256: String,
+    /// Number of raw bytes represented by `sha256`.
+    pub byte_len: u64,
+}
+
+impl CapturedStreamIdentity {
+    /// Compute an identity without retaining or exposing the raw stream.
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self {
+            sha256: crate::workspace_fs::sha256_hex(bytes),
+            byte_len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        }
+    }
+}
+
 /// Captured result from one confined subprocess execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfinedCommandResult {
@@ -158,6 +178,10 @@ pub struct ConfinedCommandResult {
     pub stdout: String,
     /// Redacted UTF-8 stderr text.
     pub stderr: String,
+    /// Identity of raw stdout before UTF-8 conversion and sanitization.
+    pub stdout_identity: Option<CapturedStreamIdentity>,
+    /// Identity of raw stderr before UTF-8 conversion and sanitization.
+    pub stderr_identity: Option<CapturedStreamIdentity>,
     /// `true` when output exceeded `max_capture_bytes`.
     pub truncated: bool,
     /// `true` when execution hit its wall-clock deadline.
@@ -316,7 +340,8 @@ impl ConfinedExecPort for OmsConfinedExecutor {
             .await
             .map_err(|error| InsightError::io("capturing confined command output", &error))?;
 
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let stdout_identity = CapturedStreamIdentity::from_bytes(&captured.stdout);
+        let stderr_identity = CapturedStreamIdentity::from_bytes(&captured.stderr);
         let stdout = sanitize_output_text(&String::from_utf8_lossy(&captured.stdout));
         let stderr = sanitize_output_text(&String::from_utf8_lossy(&captured.stderr));
 
@@ -330,6 +355,8 @@ impl ConfinedExecPort for OmsConfinedExecutor {
             exit_code,
             stdout,
             stderr,
+            stdout_identity: Some(stdout_identity),
+            stderr_identity: Some(stderr_identity),
             truncated: captured.truncated,
             timed_out,
             cancelled,

@@ -438,7 +438,7 @@ impl Tool for ChangesTool {
             .load_snapshot(&RelativeResourcePath::root(), false, true)
             .await?;
         let verification_inputs = reader
-            .load_verification_inputs(&RelativeResourcePath::root(), &snapshot)
+            .load_verification_inputs(&RelativeResourcePath::root())
             .await?;
         let graph = SourceGraph::from_snapshot(&snapshot);
         let verification_revision = verification_inputs.revision;
@@ -546,8 +546,8 @@ impl Tool for ChangesTool {
                 }
                 if include.contains("conflicts") {
                     let overlaps = detect_actor_overlaps(edits);
-                    conflict_count = conflict_count.saturating_add(overlaps.len());
-                    for overlap in overlaps {
+                    conflict_count = conflict_count.saturating_add(overlaps.count);
+                    for overlap in overlaps.rows {
                         rows.push(format!("  conflict: {overlap}"));
                     }
                 }
@@ -635,26 +635,81 @@ fn is_state_owner_name(name: &str) -> bool {
     .any(|suffix| lower.ends_with(suffix))
 }
 
-fn detect_actor_overlaps(edits: &[TrackedChangeRecord]) -> Vec<String> {
-    let mut overlaps = Vec::new();
-    for (left_idx, left) in edits.iter().enumerate() {
-        for right in edits.iter().skip(left_idx.saturating_add(1)) {
-            if left.actor == right.actor {
+const MAX_RETAINED_OVERLAP_ROWS: usize = 64;
+
+struct ActorOverlapReport {
+    count: usize,
+    rows: Vec<String>,
+}
+
+fn detect_actor_overlaps(edits: &[TrackedChangeRecord]) -> ActorOverlapReport {
+    let mut actor_ids = BTreeMap::<&str, usize>::new();
+    for edit in edits {
+        let next_id = actor_ids.len();
+        actor_ids.entry(edit.actor.as_str()).or_insert(next_id);
+    }
+    let mut ordered: Vec<&TrackedChangeRecord> = edits.iter().collect();
+    ordered.sort_by_key(|edit| (edit.start_line, edit.end_line));
+
+    let mut unique = BTreeSet::new();
+    let mut rows = Vec::new();
+    for (left_idx, left) in ordered.iter().enumerate() {
+        for right in ordered.iter().skip(left_idx.saturating_add(1)) {
+            if right.start_line > left.end_line {
+                break;
+            }
+            if left.actor == right.actor || right.end_line < left.start_line {
                 continue;
             }
-            if left.start_line <= right.end_line && right.start_line <= left.end_line {
-                let desc = format!(
-                    "overlapping lines {}-{} between `{}` and `{}`",
-                    left.start_line.max(right.start_line),
-                    left.end_line.min(right.end_line),
-                    left.actor,
-                    right.actor
-                );
-                if !overlaps.contains(&desc) {
-                    overlaps.push(desc);
-                }
+            let left_actor = actor_ids.get(left.actor.as_str()).copied().unwrap_or(0);
+            let right_actor = actor_ids.get(right.actor.as_str()).copied().unwrap_or(0);
+            let actor_pair = if left_actor <= right_actor {
+                (left_actor, right_actor)
+            } else {
+                (right_actor, left_actor)
+            };
+            let overlap_start = left.start_line.max(right.start_line);
+            let overlap_end = left.end_line.min(right.end_line);
+            if unique.insert((
+                overlap_start,
+                overlap_end,
+                actor_pair.0,
+                actor_pair.1,
+            )) && rows.len() < MAX_RETAINED_OVERLAP_ROWS
+            {
+                rows.push(format!(
+                    "overlapping lines {overlap_start}-{overlap_end} between `{}` and `{}`",
+                    left.actor, right.actor
+                ));
             }
         }
     }
-    overlaps
+    ActorOverlapReport {
+        count: unique.len(),
+        rows,
+    }
+}
+
+#[cfg(test)]
+mod changes_regression_tests {
+    use super::*;
+
+    #[test]
+    fn changes_overlap_dedup_is_indexed_and_report_rows_are_bounded() {
+        let edits: Vec<TrackedChangeRecord> = (0..100)
+            .map(|idx| TrackedChangeRecord {
+                path: "src/lib.rs".to_owned(),
+                actor: format!("actor-{idx}"),
+                tool: "edit".to_owned(),
+                start_line: 10,
+                end_line: 20,
+                added_lines: 1,
+                removed_lines: 1,
+                staged: false,
+            })
+            .collect();
+        let report = detect_actor_overlaps(&edits);
+        assert_eq!(report.count, 4_950);
+        assert_eq!(report.rows.len(), MAX_RETAINED_OVERLAP_ROWS);
+    }
 }

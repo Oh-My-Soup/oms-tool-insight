@@ -38,11 +38,12 @@ use oms_sdk::{
 };
 use oms_tool_insight::{
     BENCH_PROGRAM_HANDLE, BrokeredCheckSpec, BrokeredHttpJudge, BrokeredHttpJudgeConfig,
-    BrokeredWorkspaceReader, CHECKER_CARGO_HANDLE, CHECKER_PROGRAM_HANDLE, ConfinedCommandRequest,
-    ConfinedCommandResult, ConfinedExecPort, DEFAULT_ROOT_HANDLE, InsightError, InsightLimits,
-    InsightPack, InsightPackConfig, JUDGE_SECRET_OPERATION, JfindConfig, JfindTool,
-    JudgeDnsResolver, OmsConfinedExecutor, PassageJudgePort, ProgramAllowlist, REDACTED_MARKER,
-    StaticJudgeDnsResolver, TOOLCHAIN_PROGRAM_HANDLE, VerificationEvidenceKind,
+    BrokeredWorkspaceReader, CHECKER_CARGO_HANDLE, CHECKER_PROGRAM_HANDLE,
+    CapturedStreamIdentity, ConfinedCommandRequest, ConfinedCommandResult, ConfinedExecPort,
+    DEFAULT_ROOT_HANDLE, InsightError, InsightLimits, InsightPack, InsightPackConfig,
+    JUDGE_SECRET_OPERATION, JfindConfig, JfindTool, JudgeDnsResolver, OmsConfinedExecutor,
+    PassageJudgePort, ProgramAllowlist, REDACTED_MARKER, StaticJudgeDnsResolver,
+    TOOLCHAIN_PROGRAM_HANDLE, VerificationEvidenceKind,
     cleanse::{
         CheckerDiscovery, CheckerExecutionState, CheckerPlan, CleanseAssignment,
         CleanseCheckResult, CleanseConfig, CleanseDiagnostic, CleanseDiagnosticReport,
@@ -326,6 +327,8 @@ impl ConfinedExecPort for QueueExec {
                 exit_code: Some(0),
                 stdout: String::new(),
                 stderr: String::new(),
+                stdout_identity: None,
+                stderr_identity: None,
                 truncated: false,
                 timed_out: false,
                 cancelled: false,
@@ -1082,6 +1085,8 @@ async fn cleanse_never_reports_clean_on_timeout_cancellation_truncation_nonzero_
                 exit_code: None,
                 stdout: String::new(),
                 stderr: String::new(),
+                stdout_identity: None,
+                stderr_identity: None,
                 truncated: false,
                 timed_out: true,
                 cancelled: false,
@@ -1096,6 +1101,8 @@ async fn cleanse_never_reports_clean_on_timeout_cancellation_truncation_nonzero_
                 exit_code: None,
                 stdout: String::new(),
                 stderr: String::new(),
+                stdout_identity: None,
+                stderr_identity: None,
                 truncated: false,
                 timed_out: false,
                 cancelled: true,
@@ -1110,6 +1117,8 @@ async fn cleanse_never_reports_clean_on_timeout_cancellation_truncation_nonzero_
                 exit_code: Some(0),
                 stdout: String::new(),
                 stderr: String::new(),
+                stdout_identity: None,
+                stderr_identity: None,
                 truncated: true,
                 timed_out: false,
                 cancelled: false,
@@ -1124,6 +1133,8 @@ async fn cleanse_never_reports_clean_on_timeout_cancellation_truncation_nonzero_
                 exit_code: Some(101),
                 stdout: String::new(),
                 stderr: "fatal linker crash without structured diagnostic".to_owned(),
+                stdout_identity: None,
+                stderr_identity: None,
                 truncated: false,
                 timed_out: false,
                 cancelled: false,
@@ -1138,6 +1149,8 @@ async fn cleanse_never_reports_clean_on_timeout_cancellation_truncation_nonzero_
                 exit_code: Some(0),
                 stdout: "{\"reason\":\"compiler-message\",\"truncated".to_owned(),
                 stderr: String::new(),
+                stdout_identity: None,
+                stderr_identity: None,
                 truncated: false,
                 timed_out: false,
                 cancelled: false,
@@ -1152,6 +1165,8 @@ async fn cleanse_never_reports_clean_on_timeout_cancellation_truncation_nonzero_
                 exit_code: Some(0),
                 stdout: "[{\"filename\":\"app.py\"".to_owned(),
                 stderr: String::new(),
+                stdout_identity: None,
+                stderr_identity: None,
                 truncated: false,
                 timed_out: false,
                 cancelled: false,
@@ -1954,6 +1969,8 @@ async fn cleanse_missing_discovered_checker_never_produces_clean_even_when_other
         exit_code: Some(0),
         stdout: String::new(),
         stderr: String::new(),
+        stdout_identity: None,
+        stderr_identity: None,
         truncated: false,
         timed_out: false,
         cancelled: false,
@@ -1999,6 +2016,8 @@ async fn cleanse_missing_discovered_checker_never_produces_clean_even_when_other
             exit_code: Some(1),
             stdout: r#"{"reason":"compiler-message","message":{"level":"error","message":"bad type","code":{"code":"E0308"},"spans":[{"file_name":"src/lib.rs","line_start":1,"column_start":1,"is_primary":true}]}}"#.to_owned(),
             stderr: String::new(),
+            stdout_identity: None,
+            stderr_identity: None,
             truncated: false,
             timed_out: false,
             cancelled: false,
@@ -2008,6 +2027,8 @@ async fn cleanse_missing_discovered_checker_never_produces_clean_even_when_other
             exit_code: Some(0),
             stdout: String::new(),
             stderr: String::new(),
+            stdout_identity: None,
+            stderr_identity: None,
             truncated: false,
             timed_out: false,
             cancelled: false,
@@ -2069,6 +2090,8 @@ async fn cleanse_missing_discovered_checker_never_produces_clean_even_when_other
         exit_code: Some(0),
         stdout: String::new(),
         stderr: String::new(),
+        stdout_identity: None,
+        stderr_identity: None,
         truncated: false,
         timed_out: false,
         cancelled: false,
@@ -2096,6 +2119,8 @@ async fn cleanse_missing_discovered_checker_never_produces_clean_even_when_other
         exit_code: None,
         stdout: String::new(),
         stderr: String::new(),
+        stdout_identity: None,
+        stderr_identity: None,
         truncated: false,
         timed_out: true,
         cancelled: false,
@@ -2436,7 +2461,7 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
         lease_epoch: LeaseEpoch::new(9),
         policy_epoch: PolicyEpoch::initial(),
         capability_epoch: CapabilityEpoch::initial(),
-    });
+    }).unwrap();
     let stale_dest = RelativeResourcePath::parse("docs/stale.md").unwrap();
     let stale_err = confined_broker
         .fs_write_cas(BrokeredCasWriteRequest {
@@ -2464,7 +2489,7 @@ async fn compress_workflow_enforces_atomic_content_cas_and_refuses_unconditional
     // 7. Unsupported CAS never follows or overwrites a destination symlink.
     #[cfg(unix)]
     {
-        confined_broker.update_expected_epochs(epochs);
+        confined_broker.update_expected_epochs(epochs).unwrap();
         let outside = tempfile::tempdir().unwrap();
         let outside_target = outside.path().join("outside.txt");
         std::fs::write(&outside_target, "DO NOT OVERWRITE").unwrap();
@@ -2574,6 +2599,8 @@ async fn verify_plan_and_bench_structured_details_omit_raw_argv_and_recursively_
             exit_code: Some(0),
             stdout: "fast-out".to_owned(),
             stderr: String::new(),
+            stdout_identity: Some(CapturedStreamIdentity::from_bytes(b"fast-out")),
+            stderr_identity: Some(CapturedStreamIdentity::from_bytes(b"")),
             truncated: false,
             timed_out: false,
             cancelled: false,
@@ -2583,6 +2610,8 @@ async fn verify_plan_and_bench_structured_details_omit_raw_argv_and_recursively_
             exit_code: Some(0),
             stdout: "slow-out-diff".to_owned(),
             stderr: String::new(),
+            stdout_identity: Some(CapturedStreamIdentity::from_bytes(b"slow-out-diff")),
+            stderr_identity: Some(CapturedStreamIdentity::from_bytes(b"")),
             truncated: false,
             timed_out: false,
             cancelled: false,
@@ -2792,4 +2821,169 @@ async fn verify_plan_and_bench_structured_details_omit_raw_argv_and_recursively_
         );
     }
     assert_eq!(nested.as_object().unwrap().len(), 2);
+}
+
+async fn run_two_variant_compare(
+    responses: Vec<ConfinedCommandResult>,
+) -> oms_contracts::ToolOutput {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut allowlist = ProgramAllowlist::default();
+    let handle = ResourceHandleId::new(BENCH_PROGRAM_HANDLE).unwrap();
+    for program in ["tool-a", "tool-b"] {
+        allowlist
+            .allow_direct_executable(handle.clone(), program, None)
+            .unwrap();
+    }
+    let exec = QueueExec::with_responses(responses);
+    let pack = InsightPack::new(
+        InsightPackConfig::new(workspace.path())
+            .with_executor(exec as Arc<dyn ConfinedExecPort>)
+            .with_program_allowlist(allowlist),
+    );
+    pack.bench()
+        .execute(
+            make_invocation(
+                "bench",
+                json!({
+                    "mode": "compare",
+                    "samples": 1,
+                    "warmups": 0,
+                    "variants": [
+                        { "name": "a", "argv": ["tool-a"] },
+                        { "name": "b", "argv": ["tool-b"] }
+                    ]
+                }),
+                vec![spawn_grant(BENCH_PROGRAM_HANDLE)],
+            ),
+            make_ctx(
+                AdversarialHostFs::from_files(&[]) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn bench_compare_rejects_truncated_captures() {
+    let identity = CapturedStreamIdentity::from_bytes(b"retained-prefix");
+    let output = run_two_variant_compare(vec![
+        ConfinedCommandResult {
+            exit_code: Some(0),
+            stdout: "retained-prefix".to_owned(),
+            stderr: String::new(),
+            stdout_identity: Some(identity.clone()),
+            stderr_identity: Some(CapturedStreamIdentity::from_bytes(b"")),
+            truncated: true,
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 1,
+        },
+        ConfinedCommandResult {
+            exit_code: Some(0),
+            stdout: "retained-prefix".to_owned(),
+            stderr: String::new(),
+            stdout_identity: Some(identity),
+            stderr_identity: Some(CapturedStreamIdentity::from_bytes(b"")),
+            truncated: true,
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 1,
+        },
+    ])
+    .await;
+    assert!(output.is_error);
+    assert_eq!(output.details_json["complete"], false);
+    let text = match output.content_blocks.first() {
+        Some(oms_contracts::ContentBlock::Text { text }) => text.as_str(),
+        _ => "",
+    };
+    assert!(text.contains("comparison incomplete"));
+    assert!(!text.contains("produced identical"));
+}
+
+#[tokio::test]
+async fn bench_compare_uses_pre_redaction_raw_stream_identity() {
+    let output = run_two_variant_compare(vec![
+        ConfinedCommandResult {
+            exit_code: Some(0),
+            stdout: REDACTED_MARKER.to_owned(),
+            stderr: String::new(),
+            stdout_identity: Some(CapturedStreamIdentity::from_bytes(b"Bearer secret-one")),
+            stderr_identity: Some(CapturedStreamIdentity::from_bytes(b"")),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 1,
+        },
+        ConfinedCommandResult {
+            exit_code: Some(0),
+            stdout: REDACTED_MARKER.to_owned(),
+            stderr: String::new(),
+            stdout_identity: Some(CapturedStreamIdentity::from_bytes(b"Bearer secret-two")),
+            stderr_identity: Some(CapturedStreamIdentity::from_bytes(b"")),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            duration_ms: 1,
+        },
+    ])
+    .await;
+    assert!(output.is_error);
+    assert_eq!(output.details_json["mismatches"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn probe_truncated_command_output_is_always_incomplete() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut allowlist = ProgramAllowlist::default();
+    allowlist
+        .allow_direct_executable(
+            ResourceHandleId::new(BENCH_PROGRAM_HANDLE).unwrap(),
+            "tool-a",
+            None,
+        )
+        .unwrap();
+    let exec = QueueExec::with_responses(vec![ConfinedCommandResult {
+        exit_code: Some(0),
+        stdout: "retained prefix".to_owned(),
+        stderr: String::new(),
+        stdout_identity: Some(CapturedStreamIdentity::from_bytes(b"retained prefix")),
+        stderr_identity: Some(CapturedStreamIdentity::from_bytes(b"")),
+        truncated: true,
+        timed_out: false,
+        cancelled: false,
+        duration_ms: 1,
+    }]);
+    let pack = InsightPack::new(
+        InsightPackConfig::new(workspace.path())
+            .with_executor(exec as Arc<dyn ConfinedExecPort>)
+            .with_program_allowlist(allowlist),
+    );
+    let output = pack
+        .probe()
+        .execute(
+            make_invocation(
+                "probe",
+                json!({
+                    "steps": [{
+                        "kind": "command",
+                        "argv": ["tool-a"],
+                        "expect": {
+                            "absent": ["not-in-retained-prefix"],
+                            "max_tokens": 100
+                        }
+                    }]
+                }),
+                vec![spawn_grant(BENCH_PROGRAM_HANDLE)],
+            ),
+            make_ctx(
+                AdversarialHostFs::from_files(&[]) as Arc<dyn HostCapProxy>,
+                CancelSignal::never(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(output.is_error);
+    assert_eq!(output.details_json["failed"], 1);
 }

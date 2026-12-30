@@ -233,12 +233,21 @@ impl ConfinedRootCasWriter {
         self
     }
 
-    /// Update the active fencing epochs (invalidating any in-flight request bound to older epochs).
-    pub fn update_expected_epochs(&self, epochs: EpochSnapshot) {
+    /// Update the active fencing epochs after serializing behind every affected root mutation lock.
+    ///
+    /// Locks are acquired in resource-handle order (the deterministic [`BTreeMap`] iteration
+    /// order), so this update cannot return between a mutation's epoch validation and effect.
+    pub fn update_expected_epochs(&self, epochs: EpochSnapshot) -> Result<(), SdkError> {
+        let mut root_guards = Vec::with_capacity(self.roots.len());
+        for entry in self.roots.values() {
+            root_guards.push(entry.root_lock.lock()?);
+        }
         if let Some(lock) = &self.expected_epochs {
             let mut guard = lock.write().unwrap_or_else(PoisonError::into_inner);
             *guard = epochs;
         }
+        drop(root_guards);
+        Ok(())
     }
 
     fn resolve_root(

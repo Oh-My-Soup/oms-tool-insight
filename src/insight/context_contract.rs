@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     sync::RwLock,
 };
 
@@ -524,7 +525,44 @@ impl Tool for ContractTool {
                         expected.kind.as_str(),
                         actual.kind.as_str()
                     )),
-                    Some(_) => {}
+                    Some(actual) => {
+                        let expected_shape = canonical_public_shape(
+                            contract_path.as_str(),
+                            &contract_file.text,
+                            expected,
+                        );
+                        let actual_shape =
+                            canonical_public_shape(impl_path.as_str(), &impl_file.text, actual);
+                        match (expected_shape, actual_shape) {
+                            (Ok(expected_shape), Ok(actual_shape))
+                                if expected_shape != actual_shape =>
+                            {
+                                failures.push(format!(
+                                    "public API shape mismatch for `{}`",
+                                    expected.name
+                                ));
+                            }
+                            (Ok(_), Ok(_)) => {}
+                            (expected_result, actual_result) => {
+                                let expected_gap = expected_result.err();
+                                let actual_gap = actual_result.err();
+                                gaps.push(format!(
+                                    "unsupported or partial public API shape for `{}`{}{}",
+                                    expected.name,
+                                    expected_gap
+                                        .as_deref()
+                                        .map_or(String::new(), |reason| format!(
+                                            " in contract: {reason}"
+                                        )),
+                                    actual_gap
+                                        .as_deref()
+                                        .map_or(String::new(), |reason| format!(
+                                            " in implementation: {reason}"
+                                        ))
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             if failures.is_empty() && gaps.is_empty() {
@@ -581,5 +619,134 @@ impl Tool for ContractTool {
             is_error,
             artifacts: Vec::new(),
         })
+    }
+}
+
+fn canonical_public_shape(
+    path: &str,
+    text: &str,
+    declaration: &SymbolDeclaration,
+) -> Result<String, String> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let declaration_text = extract_line_range(
+        text,
+        declaration.start_line,
+        declaration.end_line,
+    );
+    let signature_text = extract_line_range(
+        text,
+        declaration.start_line,
+        declaration.signature_end_line,
+    );
+    let words: Vec<&str> = declaration_text
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .filter(|word| !word.is_empty())
+        .collect();
+
+    let raw_shape = match (ext.as_str(), declaration.kind) {
+        ("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs", crate::insight::SymbolKind::Function) => {
+            canonical_function_signature(&signature_text)?
+        }
+        ("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs", crate::insight::SymbolKind::Type)
+            if words.iter().any(|word| matches!(*word, "interface" | "type" | "enum")) =>
+        {
+            declaration_text
+        }
+        ("rs", crate::insight::SymbolKind::Function) => {
+            canonical_function_signature(&signature_text)?
+        }
+        ("rs", crate::insight::SymbolKind::Type)
+            if words.iter().any(|word| matches!(*word, "struct" | "enum" | "trait" | "type")) =>
+        {
+            declaration_text
+        }
+        ("go", crate::insight::SymbolKind::Function) => {
+            canonical_function_signature(&signature_text)?
+        }
+        ("go", crate::insight::SymbolKind::Type) => declaration_text,
+        ("py" | "pyi", crate::insight::SymbolKind::Function) => {
+            if !signature_text.contains("->") {
+                return Err("function return annotation is missing".to_owned());
+            }
+            canonical_function_signature(&signature_text)?
+        }
+        (_, crate::insight::SymbolKind::Constant) => signature_text,
+        _ => {
+            return Err(format!(
+                "{} declaration is not supported conservatively",
+                declaration.kind.as_str()
+            ));
+        }
+    };
+    Ok(strip_shape_whitespace(&raw_shape))
+}
+
+fn canonical_function_signature(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty signature".to_owned());
+    }
+    if let Some(without_semicolon) = trimmed.strip_suffix(';') {
+        return Ok(without_semicolon.to_owned());
+    }
+    let Some(open_body) = trimmed.rfind('{') else {
+        if trimmed.ends_with(':') {
+            return Ok(trimmed.trim_end_matches(':').to_owned());
+        }
+        return Err("signature terminator was not parsed".to_owned());
+    };
+    if trimmed.get(..open_body).is_some_and(|prefix| prefix.contains('{')) {
+        return Err("ambiguous brace in function signature".to_owned());
+    }
+    Ok(trimmed.get(..open_body).unwrap_or_default().to_owned())
+}
+
+fn strip_shape_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if let Some(active_quote) = quote {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active_quote {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"' | '`') {
+            quote = Some(ch);
+            out.push(ch);
+        } else if !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod contract_regression_tests {
+    use super::*;
+
+    #[test]
+    fn contract_rejects_same_kind_incompatible_signatures_and_interface_members() {
+        let contract = "export interface Api<T> { value?: T; }\nexport function load<T>(value?: T): Promise<T> { throw 0; }\n";
+        let implementation = "export interface Api<T> { value: string; }\nexport function load<T>(value: T): T { return value; }\n";
+        let expected = scan_declarations("contract.ts", contract);
+        let actual = scan_declarations("implementation.ts", implementation);
+        for name in ["Api", "load"] {
+            let expected_decl = expected.iter().find(|decl| decl.name == name).unwrap();
+            let actual_decl = actual.iter().find(|decl| decl.name == name).unwrap();
+            assert_eq!(expected_decl.kind, actual_decl.kind);
+            assert_ne!(
+                canonical_public_shape("contract.ts", contract, expected_decl).unwrap(),
+                canonical_public_shape("implementation.ts", implementation, actual_decl).unwrap()
+            );
+        }
     }
 }

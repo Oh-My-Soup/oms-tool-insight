@@ -1082,6 +1082,8 @@ impl ConfinedExecPort for NoopExec {
             exit_code: Some(0),
             stdout: String::new(),
             stderr: String::new(),
+            stdout_identity: None,
+            stderr_identity: None,
             truncated: false,
             timed_out: false,
             cancelled: false,

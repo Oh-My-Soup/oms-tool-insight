@@ -25,7 +25,8 @@ use crate::{
         workspace_read_footprint,
     },
     confined_exec::{
-        ConfinedCommandRequest, ConfinedExecPort, ProgramAllowlist, validate_direct_executable,
+        CapturedStreamIdentity, ConfinedCommandRequest, ConfinedExecPort, ProgramAllowlist,
+        validate_direct_executable,
     },
     error::{
         bounded_u64_to_f64, bounded_usize_to_f64, sanitize_json_value, sanitize_output_text,
@@ -166,6 +167,15 @@ impl Tool for BenchTool {
             ));
         }
 
+        if input
+            .variants
+            .iter()
+            .any(|variant| variant.argv.is_empty() || variant.argv.len() > 64)
+        {
+            return Err(SdkError::InvalidArgument(
+                "each benchmark variant requires 1..=64 argv items".to_owned(),
+            ));
+        }
         let mut unique_names = BTreeSet::new();
         let mut safe_names = Vec::with_capacity(input.variants.len());
         let mut variant_handles = Vec::with_capacity(input.variants.len());
@@ -256,11 +266,16 @@ impl Tool for BenchTool {
 
         let mut timings: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         let mut compare_mismatches = Vec::new();
+        let mut compare_incomplete = false;
         let mut failed = false;
         let mut rng_state = seed ^ 0x9e37_79b9_7f4a_7c15;
 
         for (case_idx, case_input) in cases.iter().enumerate() {
-            let mut baseline_capture: Option<(Option<i32>, String, String)> = None;
+            let mut baseline_capture: Option<(
+                Option<i32>,
+                CapturedStreamIdentity,
+                CapturedStreamIdentity,
+            )> = None;
 
             for round in 0..warmups.saturating_add(samples) {
                 let is_warmup = round < warmups;
@@ -308,7 +323,25 @@ impl Tool for BenchTool {
                             .or_default()
                             .push(outcome.duration_ms);
                         if compare_mode {
-                            let tuple = (outcome.exit_code, outcome.stdout, outcome.stderr);
+                            if outcome.truncated {
+                                failed = true;
+                                compare_incomplete = true;
+                                compare_mismatches.push(format!(
+                                    "input[{case_idx}] variant `{safe_name}` capture was truncated; comparison incomplete"
+                                ));
+                                continue;
+                            }
+                            let (Some(stdout_identity), Some(stderr_identity)) =
+                                (outcome.stdout_identity, outcome.stderr_identity)
+                            else {
+                                failed = true;
+                                compare_incomplete = true;
+                                compare_mismatches.push(format!(
+                                    "input[{case_idx}] variant `{safe_name}` lacks raw stream identity; comparison incomplete"
+                                ));
+                                continue;
+                            };
+                            let tuple = (outcome.exit_code, stdout_identity, stderr_identity);
                             match &baseline_capture {
                                 None => baseline_capture = Some(tuple),
                                 Some(expected) if expected != &tuple => {
@@ -367,8 +400,11 @@ impl Tool for BenchTool {
         }
 
         if compare_mode {
-            if compare_mismatches.is_empty() {
-                lines.push("All variants produced identical exit codes and outputs.".to_owned());
+            if compare_mismatches.is_empty() && !compare_incomplete {
+                lines.push(
+                    "All variants produced identical exit codes and complete raw outputs."
+                        .to_owned(),
+                );
             } else {
                 lines.extend(compare_mismatches.iter().cloned());
             }
@@ -384,6 +420,7 @@ impl Tool for BenchTool {
                 "launches": launches,
                 "variants": summary_map,
                 "mismatches": compare_mismatches,
+                "complete": !compare_incomplete,
             })),
             is_error: failed,
             artifacts: Vec::new(),
@@ -608,43 +645,92 @@ fn expand_bench_argv(
     input: Option<&str>,
     seed: u64,
 ) -> Result<Vec<String>, SdkError> {
+    if argv.is_empty() || argv.len() > 64 {
+        return Err(SdkError::InvalidArgument(
+            "benchmark argv requires 1..=64 items".to_owned(),
+        ));
+    }
     let seed_str = seed.to_string();
     let mut expanded = Vec::with_capacity(argv.len());
     let mut total_bytes = 0usize;
     for (idx, raw) in argv.iter().enumerate() {
-        let mut current = raw.clone();
-        if current.contains("{input}") {
-            if idx == 0 {
-                return Err(SdkError::InvalidArgument(
-                    "benchmark executable argv[0] cannot contain `{input}`".to_owned(),
-                ));
-            }
-            let Some(val) = input else {
-                return Err(SdkError::InvalidArgument(
-                    "`{input}` placeholder requires `inputs`".to_owned(),
-                ));
-            };
-            current = current.replace("{input}", val);
+        let input_count = raw.match_indices("{input}").count();
+        let seed_count = raw.match_indices("{seed}").count();
+        if idx == 0 && (input_count > 0 || seed_count > 0) {
+            return Err(SdkError::InvalidArgument(
+                "benchmark executable argv[0] cannot contain placeholders".to_owned(),
+            ));
         }
-        if current.contains("{seed}") {
-            if idx == 0 {
-                return Err(SdkError::InvalidArgument(
-                    "benchmark executable argv[0] cannot contain `{seed}`".to_owned(),
-                ));
+        let input_value = if input_count > 0 {
+            Some(input.ok_or_else(|| {
+                SdkError::InvalidArgument(
+                    "`{input}` placeholder requires `inputs`".to_owned(),
+                )
+            })?)
+        } else {
+            None
+        };
+        let removed = input_count
+            .checked_mul("{input}".len())
+            .and_then(|bytes| {
+                seed_count
+                    .checked_mul("{seed}".len())
+                    .and_then(|seed_bytes| bytes.checked_add(seed_bytes))
+            })
+            .ok_or_else(|| SdkError::InvalidArgument("benchmark argv size overflow".to_owned()))?;
+        let inserted = input_count
+            .checked_mul(input_value.map_or(0, str::len))
+            .and_then(|bytes| {
+                seed_count
+                    .checked_mul(seed_str.len())
+                    .and_then(|seed_bytes| bytes.checked_add(seed_bytes))
+            })
+            .ok_or_else(|| SdkError::InvalidArgument("benchmark argv size overflow".to_owned()))?;
+        let projected = raw
+            .len()
+            .checked_sub(removed)
+            .and_then(|bytes| bytes.checked_add(inserted))
+            .ok_or_else(|| SdkError::InvalidArgument("benchmark argv size overflow".to_owned()))?;
+        let projected_total = total_bytes
+            .checked_add(projected)
+            .and_then(|bytes| bytes.checked_add(1))
+            .ok_or_else(|| SdkError::InvalidArgument("benchmark argv size overflow".to_owned()))?;
+        if projected_total > MAX_BENCH_ARGV_BYTES {
+            return Err(SdkError::InvalidArgument(format!(
+                "expanded argv exceeds {MAX_BENCH_ARGV_BYTES} bytes"
+            )));
+        }
+
+        let mut current = String::with_capacity(projected);
+        let mut cursor = 0usize;
+        while cursor < raw.len() {
+            let tail = raw.get(cursor..).unwrap_or_default();
+            let next_input = tail.find("{input}").map(|offset| (offset, true));
+            let next_seed = tail.find("{seed}").map(|offset| (offset, false));
+            let next = match (next_input, next_seed) {
+                (Some(left), Some(right)) => Some(if left.0 <= right.0 { left } else { right }),
+                (Some(found), None) | (None, Some(found)) => Some(found),
+                (None, None) => None,
+            };
+            let Some((offset, is_input)) = next else {
+                current.push_str(tail);
+                break;
+            };
+            current.push_str(tail.get(..offset).unwrap_or_default());
+            if is_input {
+                current.push_str(input_value.unwrap_or_default());
+                cursor = cursor.saturating_add(offset).saturating_add("{input}".len());
+            } else {
+                current.push_str(&seed_str);
+                cursor = cursor.saturating_add(offset).saturating_add("{seed}".len());
             }
-            current = current.replace("{seed}", &seed_str);
         }
         if current.contains('\0') {
             return Err(SdkError::InvalidArgument(
                 "expanded benchmark argument contains NUL byte".to_owned(),
             ));
         }
-        total_bytes = total_bytes.saturating_add(current.len()).saturating_add(1);
-        if total_bytes > MAX_BENCH_ARGV_BYTES {
-            return Err(SdkError::InvalidArgument(format!(
-                "expanded argv exceeds {MAX_BENCH_ARGV_BYTES} bytes"
-            )));
-        }
+        total_bytes = projected_total;
         expanded.push(current);
     }
     Ok(expanded)
@@ -674,4 +760,20 @@ fn extract_version_number(output: &str) -> Option<String> {
         .captures(output)
         .and_then(|caps| caps.get(1))
         .map(|matched| matched.as_str().to_owned())
+}
+
+#[cfg(test)]
+mod bench_regression_tests {
+    use super::*;
+
+    #[test]
+    fn bench_expansion_rejects_projected_input_and_seed_size_before_replace() {
+        let repeated = "{input}".repeat(4_096);
+        let argv = vec!["tool".to_owned(), repeated];
+        let error = expand_bench_argv(&argv, Some("0123456789"), u64::MAX).unwrap_err();
+        assert!(error.to_string().contains("expanded argv exceeds"));
+
+        let too_many = vec!["arg".to_owned(); 65];
+        assert!(expand_bench_argv(&too_many, None, 0).is_err());
+    }
 }

@@ -312,6 +312,7 @@ impl Tool for ProbeTool {
                         .await
                         .map_err(SdkError::from)?;
                     let is_err = !outcome.succeeded();
+                    let capture_truncated = outcome.truncated;
                     let combined = if outcome.stderr.is_empty() {
                         outcome.stdout
                     } else if outcome.stdout.is_empty() {
@@ -327,7 +328,11 @@ impl Tool for ProbeTool {
                         rows.push(format!("{step_no} FAIL: probe output exceeded 4 MiB cap"));
                         break;
                     }
-                    let problems = check_probe_expectations(&combined, is_err, tokens, expect);
+                    let mut problems =
+                        check_probe_expectations(&combined, is_err, tokens, expect);
+                    if capture_truncated {
+                        problems.insert(0, "output truncated; observation incomplete".to_owned());
+                    }
                     if !problems.is_empty() {
                         failed_steps = failed_steps.saturating_add(1);
                     }
