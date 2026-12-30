@@ -304,7 +304,7 @@ mod cli_tests {
                 .is_err()
         );
 
-        let executable = std::env::current_exe().unwrap();
+        let executable = env::current_exe().unwrap();
         let logical_name = executable
             .file_name()
             .and_then(|name| name.to_str())
