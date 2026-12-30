@@ -350,6 +350,7 @@ impl ConfinedExecPort for OmsConfinedExecutor {
             CaptureEnd::TimedOut => (None, true, false),
             CaptureEnd::Cancelled => (None, false, true),
         };
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         Ok(ConfinedCommandResult {
             exit_code,
